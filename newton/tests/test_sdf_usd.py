@@ -173,6 +173,34 @@ def test_usd_sdf_with_default_shape_cfg(test, device):
         )
 
 
+def test_usd_force_sdf_with_default_shape_cfg(test, device):
+    """Propagate the builder's force-SDF default to imported USD meshes."""
+    from pxr import Usd, UsdPhysics
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        usd_path = Path(tmpdir) / "test_default_force_sdf.usda"
+        stage = Usd.Stage.CreateNew(str(usd_path))
+        UsdPhysics.Scene.Define(stage, "/PhysicsScene")
+
+        _add_rigid_body(stage, "/World/Body1")
+        _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
+        stage.Save()
+
+        builder = newton.ModelBuilder()
+        builder.default_shape_cfg.configure_sdf(force_sdf=True)
+
+        result = builder.add_usd(str(usd_path))
+        shape = result["path_shape_map"]["/World/Body1/CollisionMesh"]
+        test.assertTrue(builder.shape_force_sdf[shape])
+
+        model = builder.finalize(device=device)
+        test.assertGreaterEqual(
+            int(model._shape_sdf_index.numpy()[shape]),
+            0,
+            "Expected SDF forced by default_shape_cfg during finalize.",
+        )
+
+
 def test_usd_sdf_padding(test, device):
     """USD newton:sdfPadding is passed to mesh.build_sdf(margin=...)."""
     from pxr import Sdf, Usd, UsdPhysics
@@ -739,6 +767,7 @@ for cuda_test in (
     test_usd_sdf_mesh_attributes,
     test_usd_sdf_mesh_uses_simplified_collision_edges,
     test_usd_sdf_with_default_shape_cfg,
+    test_usd_force_sdf_with_default_shape_cfg,
     test_usd_sdf_padding,
     test_usd_sdf_api_applied_no_authored_attrs,
 ):
