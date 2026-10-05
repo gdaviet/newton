@@ -5,7 +5,7 @@
 
 Shows how to programmatically create a variety of
 collision shapes using the newton.ModelBuilder() API.
-Supports XPBD (default), VBD, Style3D and Kamino SCC solvers.
+Supports XPBD (default), VBD, Style3D, Kamino SCC, and Kamino LOX solvers.
 
 Success criteria:
 - Seven shapes appear: ellipsoid, cylinder, sphere, capsule, box, bunny, and cone.
@@ -17,6 +17,7 @@ Runs:
 - `python -m newton.examples basic_shapes --solver vbd`
 - `python -m newton.examples basic_shapes --solver kamino`
 - `python -m newton.examples basic_shapes --solver style3d`
+- `python -m newton.examples basic_shapes --solver lox`
 """
 
 import warp as wp
@@ -30,6 +31,7 @@ SUBSTEPS = {
     "vbd": 5,
     "xpbd": 5,
     "kamino": 6,
+    "lox": 5,
     "style3d": 2,
 }
 
@@ -47,7 +49,7 @@ class Example:
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         builder = newton.ModelBuilder()
-        if self.solver_type == "kamino":
+        if self.solver_type in ("kamino", "lox"):
             newton.solvers.SolverKamino.register_custom_attributes(builder)
 
         builder.default_shape_cfg.mu = 1.0  # Friction coefficient
@@ -135,6 +137,10 @@ class Example:
             self.solver = newton.solvers.SolverStyle3D(
                 self.model, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY
             )
+        elif self.solver_type == "lox":
+            self.model.rigid_contact_max = 256
+            solver_config = newton.solvers.SolverKamino.Config.from_model(self.model, dynamics_solver="lox")
+            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
         else:
             self.solver = newton.solvers.SolverXPBD(self.model, iterations=5)
 
@@ -314,8 +320,8 @@ if __name__ == "__main__":
         "--solver",
         type=str,
         default="xpbd",
-        choices=["vbd", "xpbd", "kamino", "style3d"],
-        help="Solver type: xpbd (default), vbd, kamino, or style3d",
+        choices=["vbd", "xpbd", "kamino", "style3d", "lox"],
+        help="Solver type: xpbd (default), vbd, kamino, style3d, or lox",
     )
 
     viewer, args = newton.examples.init(parser)

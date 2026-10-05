@@ -18,6 +18,7 @@ Runs:
 - `python -m newton.examples basic_conveyor --solver vbd --belt-speed 2.0`
 - `python -m newton.examples basic_conveyor --solver kamino`
 - `python -m newton.examples basic_conveyor --solver style3d`
+- `python -m newton.examples basic_conveyor --solver lox`
 """
 
 import math
@@ -386,7 +387,7 @@ class Example:
             builder.add_articulation([builder.add_joint_free(bag_body)], label=f"bag_{i}")
             self.bag_bodies.append(bag_body)
 
-        if solver_type == "kamino":
+        if solver_type in ("kamino", "lox"):
             newton.solvers.SolverKamino.register_custom_attributes(builder)
 
         builder.color()
@@ -414,6 +415,10 @@ class Example:
                 self.model,
                 dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
             )
+        elif solver_type == "lox":
+            self.model.rigid_contact_max = 1024
+            solver_config = newton.solvers.SolverKamino.Config.from_model(self.model, dynamics_solver="lox")
+            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
         else:
             self.solver = newton.solvers.SolverXPBD(self.model)
 
@@ -524,7 +529,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--solver",
         type=str,
-        choices=["xpbd", "vbd", "kamino", "style3d"],
+        choices=["xpbd", "vbd", "kamino", "style3d", "lox"],
         default="xpbd",
         help="Solver backend to use.",
     )
