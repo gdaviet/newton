@@ -21,6 +21,7 @@ Success criteria:
 
 Runs:
 - `python -m newton.examples sensor_contact`
+- `python -m newton.examples sensor_contact --solver lox`
 """
 
 import logging
@@ -49,7 +50,7 @@ class Example:
         self.solver_type = getattr(args, "solver", "mujoco")
 
         builder = newton.ModelBuilder()
-        if self.solver_type == "kamino":
+        if self.solver_type in ("kamino", "lox"):
             newton.solvers.SolverKamino.register_custom_attributes(builder)
         else:
             newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
@@ -87,6 +88,11 @@ class Example:
             )
             self.collision_pipeline = None
             self.contacts = self.solver.contacts
+        elif self.solver_type == "lox":
+            solver_config = newton.solvers.SolverKamino.Config.from_model(self.model, dynamics_solver="lox")
+            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+            self.collision_pipeline = newton.CollisionPipeline(self.model, soft_contact_max=0)
+            self.contacts = self.collision_pipeline.contacts()
         else:
             self.solver = newton.solvers.SolverMuJoCo(
                 self.model,
@@ -161,6 +167,8 @@ class Example:
     def simulate(self):
         self.state_0.clear_forces()
         self.viewer.apply_forces(self.state_0)
+        if self.solver_type == "lox":
+            self.collision_pipeline.collide(self.state_0, self.contacts)
         wp.copy(self.contact_state.body_q, self.state_0.body_q)
         wp.copy(self.contact_state.body_qd, self.state_0.body_qd)
         contacts = None if self.collision_pipeline is None else self.contacts
@@ -260,7 +268,7 @@ class Example:
 
 if __name__ == "__main__":
     parser = newton.examples.create_parser()
-    parser.add_argument("--solver", choices=["mujoco", "kamino"], default="mujoco")
+    parser.add_argument("--solver", choices=["mujoco", "kamino", "lox"], default="mujoco")
 
     viewer, args = newton.examples.init(parser)
 
