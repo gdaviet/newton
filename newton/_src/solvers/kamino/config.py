@@ -1852,14 +1852,14 @@ class LOXSolverConfig:
     proximal warm start.
     """
 
-    contact_implicit_restitution: bool = False
+    contact_implicit_restitution: bool = True
     """Whether each local contact solve decides the restitution of a speculative impact implicitly.
 
-    Restitution applies either way. By default, the bounce target of each contact is fixed at the
-    beginning of the step from its gap and impact velocity. When enabled, each local contact solve
-    chooses between closing the speculative gap and bouncing from its current reaction-free normal
-    velocity, with the beginning-of-step gap and impact velocity, which better preserves energy in
-    speculative impacts.
+    Restitution applies either way. Enabled (the default), each local contact solve chooses between
+    closing the speculative gap and bouncing from its current reaction-free normal velocity, with
+    the beginning-of-step gap and impact velocity, so a speculative contact that closes within the
+    step bounces. Disabled, the bounce target of each contact is fixed at the beginning of the step
+    from its gap and impact velocity, and only contacts already closed then bounce.
     """
 
     contact_spatial_friction: bool = False
