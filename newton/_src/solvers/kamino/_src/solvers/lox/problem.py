@@ -202,7 +202,7 @@ class LOXProblem:
         rotation_correction: JointCorrectionMode = JointCorrectionMode.TWOPI,
         joint_proximal_relaxation: float = 0.0,
         contact_compliance: bool = False,
-        contact_implicit_restitution: bool = False,
+        contact_implicit_restitution: bool = True,
         contact_spatial_friction: bool = False,
         contact_shape_flags: wp.array[wp.int32] | None = None,
         deformables: "DeformableProblem | None" = None,

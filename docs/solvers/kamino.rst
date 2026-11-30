@@ -434,8 +434,9 @@ LOX contact extensions
 ----------------------
 
 Enable these features through ``config.lox`` after selecting
-``dynamics_solver="lox"``. They are disabled by default, except spatial
-friction, which follows the shapes' friction modes.
+``dynamics_solver="lox"``. Implicit restitution is enabled by default, and
+spatial friction follows the shapes' friction modes. Contact compliance
+is disabled by default.
 
 * ``contact_compliance=True`` turns contacts with a positive per-contact
   stiffness ``k`` [N/m] (:attr:`newton.Contacts.rigid_contact_stiffness`) into
@@ -446,11 +447,13 @@ friction, which follows the shapes' friction modes.
   the spring-damper, so they ignore restitution. Contacts without a positive
   stiffness remain hard. :class:`newton.CollisionPipeline` provides per-contact
   stiffness only for hydroelastic contacts.
-* ``contact_implicit_restitution=True`` decides the restitution of speculative
-  impacts inside each local contact update, from its current reaction-free normal
-  velocity, which better preserves energy in speculative impacts. Restitution
-  applies either way: by default, the bounce target is fixed at the beginning of
-  the step.
+* ``contact_implicit_restitution=True`` (the default) decides the restitution of
+  speculative impacts inside each local contact update, from its current
+  reaction-free normal velocity, so a speculative contact that closes within the
+  step bounces. Restitution applies either way: with
+  ``contact_implicit_restitution=False``, the bounce target is fixed at the
+  beginning of the step, and a speculative contact that closes during the step
+  does not bounce.
 * Spatial friction applies the shape ``mu_torsional`` and ``mu_rolling``
   coefficients, both in metres, on contacts whose
   :attr:`~newton.ModelBuilder.ShapeConfig.friction_mode` enables torsional or
