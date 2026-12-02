@@ -12,6 +12,8 @@
 #
 ###########################################################################
 
+import logging
+
 import numpy as np
 import warp as wp
 import yaml
@@ -19,6 +21,8 @@ import yaml
 import newton
 import newton.examples
 from newton.examples.contacts.example_pyramid import add_pyramid
+
+logger = logging.getLogger(__name__)
 
 PYRAMID_SIZE = 10
 PYRAMID_CUBE_HALF = 0.02
@@ -401,7 +405,7 @@ class Example:
             hide_collision_shapes=True,
         )
         self.supplemental_robot_colliders = _add_visual_mesh_box_colliders(world_builder)
-        print(f"[INFO] Added {len(self.supplemental_robot_colliders)} supplemental DR Legs colliders")
+        logger.info("Added %d supplemental DR Legs colliders", len(self.supplemental_robot_colliders))
 
         self.policy_joint_coord_indices, self.actuated_dof_indices, self.actuated_target_indices = (
             _resolve_policy_joint_indices(world_builder)
@@ -532,7 +536,7 @@ class Example:
         self.policy, self.policy_input_name, self.policy_output_name = _load_policy(
             str(policy_path), self.device, self.world_count
         )
-        print(f"[INFO] Loaded DR Legs walking policy from {policy_path}")
+        logger.info("Loaded DR Legs walking policy from %s", policy_path)
 
         state_body_q_initial = self.state_0.body_q.numpy()
         self.initial_root_x = state_body_q_initial[self.root_body_indices, 0].copy()
