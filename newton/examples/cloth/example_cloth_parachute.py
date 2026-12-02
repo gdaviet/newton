@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import itertools
+import logging
 import math
 
 import numpy as np
@@ -41,6 +42,8 @@ from newton.examples.kamino.example_kamino_robot_dr_legs_pyramid import (
     _mark_dynamic_soft_contact,
     _resolve_policy_joint_indices,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @wp.kernel
@@ -390,9 +393,10 @@ class Example:
             raise ValueError(f"Expected the DR Legs pelvis to be body 0, found {self.robot_root_body}.")
 
         supplemental_colliders = _add_visual_mesh_box_colliders(builder)
-        print(
-            f"[INFO] Imported DR Legs at {self.robot_scale:.2f}x scale and added "
-            f"{len(supplemental_colliders)} supplemental colliders"
+        logger.info(
+            "Imported DR Legs at %.2fx scale and added %d supplemental colliders",
+            self.robot_scale,
+            len(supplemental_colliders),
         )
         robot_shapes = list(range(len(builder.shape_body)))
 
@@ -683,7 +687,7 @@ class Example:
 
         policy_path = policy_asset_path / "dr_legs" / "rl_policies" / self.policy_config["policy_file"]
         self.policy, self.policy_input_name, self.policy_output_name = _load_policy(str(policy_path), self.device, 1)
-        print(f"[INFO] Loaded DR Legs walking policy from {policy_path}")
+        logger.info("Loaded DR Legs walking policy from %s", policy_path)
 
         initial_body_q = self.state_0.body_q.numpy()
         self.initial_root_position = initial_body_q[self.robot_root_body, :3].copy()
@@ -793,7 +797,7 @@ class Example:
             )
         )
         self.path_position.assign([wp.vec2(float(root_q[0]), float(root_q[1]))])
-        print(f"[INFO] Landing settled at t={self.sim_time:.2f} s; starting the DR Legs walking policy")
+        logger.info("Landing settled at t=%.2f s. Starting the DR Legs walking policy.", self.sim_time)
 
     def _policy_step(self):
         """Evaluate the DR Legs walking policy and update joint targets."""
