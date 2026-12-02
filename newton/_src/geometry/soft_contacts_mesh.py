@@ -488,6 +488,8 @@ _MESH_FEATURE_INSIDE = wp.constant(8)
 _MESH_FEATURE_RECOVERY = wp.constant(16)
 # Keep unresolved primitives for DAT without inventing an inside/outside force orientation.
 _MESH_FEATURE_SIGN_UNKNOWN = wp.constant(32)
+# The world-space offset is too short to supply the contact normal.
+_MESH_FEATURE_DEGENERATE_OFFSET = wp.constant(64)
 
 
 @wp.func
@@ -1202,6 +1204,9 @@ def _evaluate_mesh_contacts(
     if distance_world > CONTACT_NORMAL_DEGENERATE_EPS:
         sign = wp.where((feature[0] & _MESH_FEATURE_INSIDE) != 0, -1.0, 1.0)
         normal = sign * diff_world / distance_world
+    elif distance_world <= CONTACT_NORMAL_DEGENERATE_EPS:
+        # Detection reinitializes this record before evaluating its geometry.
+        features[tid] = wp.vec3i(feature[0] | _MESH_FEATURE_DEGENERATE_OFFSET, feature[1], feature[2])
 
     soft_contact_particle[tid] = particle
     soft_contact_indices[tid] = corners

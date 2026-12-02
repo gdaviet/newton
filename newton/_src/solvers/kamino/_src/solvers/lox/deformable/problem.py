@@ -106,7 +106,6 @@ class DeformableProblem:
         self._rigid_normal_cone_filtering = config.deformable_enable_rigid_contact_normal_cone_filtering
         # The collider meshes are gathered once on the host, outside any graph capture of the contact rows
         self._collider_topology = ColliderMeshTopology(model, include_shapes=self._rigid_normal_cone_filtering)
-        self._normal_cone_filtering_min_distance = config.deformable_normal_cone_filtering_min_distance
         # Cloth triangles are two-sided; the boundary triangles of the soft bodies face outwards
         self._face_side: wp.array[wp.float32] | None = None
         if model.tri_count > 0:
@@ -254,6 +253,7 @@ class DeformableProblem:
             state.particle_q,
             state.particle_qd,
             full_inverse_weight,
+            body_vector_index,
             time_step,
             stabilization_fraction,
             dead_zone,
@@ -340,7 +340,6 @@ class DeformableProblem:
             friction_mix_mode=self._friction_mix_mode,
             restitution_mix_mode=self._restitution_mix_mode,
             rigid_normal_cone_filtering=self._rigid_normal_cone_filtering,
-            normal_cone_filtering_min_distance=self._normal_cone_filtering_min_distance,
             collider_topology=self._collider_topology,
             face_side=self._face_side,
         )

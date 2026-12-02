@@ -15,7 +15,14 @@ Jacobi sweep and select the bodies and particles that receive splitting weights.
 
 import warp as wp
 
-from .......geometry.soft_contacts_mesh import _MESH_FEATURE_SIGN_UNKNOWN
+from .......geometry.kernels import triangle_closest_point
+from .......geometry.soft_contacts_mesh import (
+    _MESH_FEATURE_DEGENERATE_OFFSET,
+    _MESH_FEATURE_INSIDE,
+    _MESH_FEATURE_SIGN_UNKNOWN,
+    CONTACT_NORMAL_DEGENERATE_EPS,
+)
+from .......geometry.soft_contacts_sdf import _is_analytic
 from .......utils.mesh import MeshAdjacencyData
 from ....core.materials import MaterialMixMode
 from ....core.types import mat36f, vec6f
@@ -25,10 +32,12 @@ from ..projection_kernels import PARTICLE_COEFFICIENT_TOLERANCE
 from ..system_kernels import compute_structural_correction
 from ..types import PARTICLE_ROW_BILATERAL, ParticleContactStatus
 from .contact_filter import (
+    _CONE_SINE,
+    _FEATURE_EPSILON,
     CONTACT_CONE_INSIDE,
     CONTACT_CONE_OUTSIDE,
-    CONTACT_CONE_PENETRATING,
     classify_surface_contact,
+    surface_contact_side,
 )
 
 ###
@@ -39,6 +48,7 @@ __all__ = [
     "_finish_particle_contacts",
     "_load_particle_attachments",
     "_load_particle_contacts",
+    "_prune_particle_contact_exits",
     "mix_contact_material",
 ]
 
@@ -95,6 +105,31 @@ class _SoftContactCollider:
     velocity: wp.vec3f
     surface_velocity: wp.vec3f
     center_of_mass: wp.vec3f
+
+
+@wp.struct
+class _ColliderContactFeature:
+    verdict: wp.int32
+    side: wp.int32
+    face: wp.int32
+    local_direction: wp.vec3f
+    local_point: wp.vec3f
+
+
+@wp.struct
+class _ContactExit:
+    support: wp.vec3i
+    face: wp.int32
+    point: wp.vec3f
+    direction: wp.vec3f
+    signed_distance: wp.float32
+
+
+@wp.struct
+class _ContactExitLists:
+    heads: wp.array[wp.int32]
+    next: wp.array[wp.int32]
+    exits: wp.array[_ContactExit]
 
 
 ###
@@ -252,7 +287,9 @@ def _classify_collider_contact(
     shape: wp.int32,
     body: wp.int32,
     body_point: wp.vec3f,
-    normal: wp.vec3f,
+    direction: wp.vec3f,
+    geometric_only: bool,
+    check_side: bool,
     data_bodies_q_i: wp.array[wp.transformf],
     shape_transform: wp.array[wp.transformf],
     shape_scale: wp.array[wp.vec3f],
@@ -264,17 +301,17 @@ def _classify_collider_contact(
     collider_adjacency: MeshAdjacencyData,
     collider_face_side: wp.array[wp.float32],
 ):
-    """Classify the contact normal against the collider mesh feature of a rigid-soft contact point.
+    """Classify a contact direction against its collider mesh feature.
 
     The collider point is located on its mesh in the scaled shape frame. Shapes without a collider
     mesh admit every direction.
-
-    Returns:
-        The cone verdict, and for a concave or penetrated feature its outward face normal in world frame.
     """
+    result = _ColliderContactFeature()
+    result.verdict = CONTACT_CONE_INSIDE
+    result.face = -1
     tri_offset = shape_tri_offset[shape]
     if tri_offset < 0:
-        return CONTACT_CONE_INSIDE, wp.vec3f(0.0)
+        return result
     X_bs = shape_transform[shape]
     rotation = wp.transform_get_rotation(X_bs)
     if body >= 0:
@@ -282,19 +319,160 @@ def _classify_collider_contact(
     local_point = wp.transform_point(wp.transform_inverse(X_bs), body_point)
     query = wp.mesh_query_point_no_sign(shape_source_ptr[shape], wp.cw_div(local_point, shape_scale[shape]), 1.0e6)
     if not query.result:
-        return CONTACT_CONE_INSIDE, wp.vec3f(0.0)
+        return result
     face = tri_offset + query.face
-    verdict, face_normal = classify_surface_contact(
-        wp.vec3i(collider_tri_indices[face, 0], collider_tri_indices[face, 1], collider_tri_indices[face, 2]),
-        wp.vec3(query.u, query.v, 1.0 - query.u - query.v),
-        wp.quat_rotate_inv(rotation, normal),
+    vertices = wp.vec3i(collider_tri_indices[face, 0], collider_tri_indices[face, 1], collider_tri_indices[face, 2])
+    weights = wp.vec3(query.u, query.v, 1.0 - query.u - query.v)
+    result.face = face
+    result.local_direction = wp.quat_rotate_inv(rotation, direction)
+    result.local_point = local_point
+    verdict, _face_normal = classify_surface_contact(
+        vertices,
+        weights,
+        result.local_direction,
         collider_position,
         collider_tri_indices,
         collider_edge_indices,
         collider_adjacency,
         collider_face_side,
+        geometric_only,
     )
-    return verdict, wp.quat_rotate(rotation, face_normal)
+    result.verdict = verdict
+    if check_side and verdict != CONTACT_CONE_OUTSIDE:
+        result.side = surface_contact_side(
+            vertices,
+            weights,
+            result.local_direction,
+            collider_position,
+            collider_tri_indices,
+            collider_edge_indices,
+            collider_adjacency,
+            collider_face_side,
+        )
+    return result
+
+
+@wp.func
+def _insert_contact_exit(
+    exits: _ContactExitLists,
+    row: int,
+    particles: wp.vec3i,
+    weights: wp.vec3f,
+    collider: _ColliderContactFeature,
+    distance: float,
+    inside: bool,
+):
+    support = wp.vec3i(-1)
+    count = int(0)
+    for slot in range(3):
+        particle = particles[slot]
+        if particle >= 0 and weights[slot] > _FEATURE_EPSILON:
+            i = count
+            while i > 0 and support[i - 1] > particle:
+                support[i] = support[i - 1]
+                i -= 1
+            support[i] = particle
+            count += 1
+    if count == 0:
+        return
+    candidate = _ContactExit()
+    candidate.support = support
+    candidate.face = collider.face
+    candidate.point = collider.local_point + distance * collider.local_direction
+    candidate.direction = -collider.local_direction if inside else collider.local_direction
+    candidate.signed_distance = -distance if inside else distance
+    exits.exits[row] = candidate
+    exits.next[row] = wp.atomic_exch(exits.heads, support[0], row)
+
+
+@wp.func
+def _contact_has_dynamic_endpoint(
+    particles: wp.array2d[wp.int32],
+    coefficients: wp.array2d[wp.float32],
+    particle_inverse_weight: wp.array[wp.float32],
+    body_vector_index: wp.array[wp.int32],
+    row: int,
+    body: int,
+) -> bool:
+    if body >= 0 and body_vector_index[body] >= 0:
+        return True
+    for slot in range(4):
+        particle = particles[row, slot]
+        if (
+            particle >= 0
+            and wp.abs(coefficients[row, slot]) > PARTICLE_COEFFICIENT_TOLERANCE
+            and particle_inverse_weight[particle] > 0.0
+        ):
+            return True
+    return False
+
+
+@wp.func
+def _point_on_triangle(point: wp.vec3f, a: wp.vec3f, b: wp.vec3f, c: wp.vec3f) -> bool:
+    closest, _weights, _feature = triangle_closest_point(a, b, c, point)
+    return wp.length_sq(closest - point) <= CONTACT_NORMAL_DEGENERATE_EPS * CONTACT_NORMAL_DEGENERATE_EPS
+
+
+@wp.func
+def _exits_compete(
+    candidate: _ContactExit,
+    nearer: _ContactExit,
+    distance: float,
+    position: wp.array[wp.vec3f],
+    triangles: wp.array2d[wp.int32],
+    adjacency: MeshAdjacencyData,
+    face_side: wp.array[wp.float32],
+) -> bool:
+    if wp.length_sq(candidate.point - nearer.point) <= CONTACT_NORMAL_DEGENERATE_EPS * CONTACT_NORMAL_DEGENERATE_EPS:
+        return True
+    if (
+        candidate.support[1] < 0
+        or candidate.support[2] >= 0
+        or candidate.signed_distance >= 0.0
+        or nearer.signed_distance >= 0.0
+    ):
+        return False
+
+    # Edge queries can slide on the same cloth edge. At the farther witness,
+    # require a shorter opposing projection onto the nearer row's actual face.
+    face = nearer.face
+    a = position[triangles[face, 0]]
+    b = position[triangles[face, 1]]
+    c = position[triangles[face, 2]]
+    outward = face_side[face] * wp.normalize(wp.cross(b - a, c - a))
+    depth = wp.dot(outward, a - candidate.point)
+    if (
+        depth <= CONTACT_NORMAL_DEGENERATE_EPS
+        or depth + CONTACT_NORMAL_DEGENERATE_EPS >= distance
+        or wp.dot(outward, candidate.direction) >= -_CONE_SINE
+        or wp.dot(outward, nearer.direction) <= 0.0
+    ):
+        return False
+    projection = candidate.point + depth * outward
+    if _point_on_triangle(projection, a, b, c):
+        return True
+
+    # A triangulation seam need not separate the two points on a planar face.
+    for slot in range(3):
+        edge = adjacency.tri_edge_indices[face, slot]
+        if edge < 0:
+            continue
+        neighbor = adjacency.edge_tri_indices[edge, 0]
+        if neighbor == face:
+            neighbor = adjacency.edge_tri_indices[edge, 1]
+        if neighbor < 0:
+            continue
+        u = position[triangles[neighbor, 0]]
+        v = position[triangles[neighbor, 1]]
+        w = position[triangles[neighbor, 2]]
+        if (
+            wp.abs(wp.dot(outward, u - a)) <= CONTACT_NORMAL_DEGENERATE_EPS
+            and wp.abs(wp.dot(outward, v - a)) <= CONTACT_NORMAL_DEGENERATE_EPS
+            and wp.abs(wp.dot(outward, w - a)) <= CONTACT_NORMAL_DEGENERATE_EPS
+            and _point_on_triangle(projection, u, v, w)
+        ):
+            return True
+    return False
 
 
 ###
@@ -327,7 +505,8 @@ def _load_particle_contacts(
     shape_transform: wp.array[wp.transformf],
     shape_scale: wp.array[wp.vec3f],
     filter_surface_contacts: wp.bool,
-    normal_cone_filtering_min_distance: wp.float32,
+    has_soft_solids: wp.bool,
+    contact_exits: _ContactExitLists,
     particle_q: wp.array[wp.vec3f],
     particle_qd: wp.array[wp.vec3f],
     particle_radius: wp.array[wp.float32],
@@ -335,6 +514,8 @@ def _load_particle_contacts(
     newton_to_packed: wp.array[wp.int32],
     particle_world: wp.array[wp.int32],
     particle_inverse_weight: wp.array[wp.float32],
+    body_vector_index: wp.array[wp.int32],
+    shape_type: wp.array[wp.int32],
     shape_body: wp.array[wp.int32],
     shape_world: wp.array[wp.int32],
     shape_margin: wp.array[wp.float32],
@@ -368,9 +549,10 @@ def _load_particle_contacts(
     """Load each soft contact detected by Newton into its particle contact row.
 
     Malformed records leave their row unused; a contact between worlds fails its world
-    when the projection blocks are prepared. With ``filter_surface_contacts``, a contact whose
-    direction leaves the normal cone of the particle feature or of the collider mesh feature is
-    filtered out, and a contact on a concave feature takes the face normal of that feature.
+    when the projection blocks are prepared. With ``filter_surface_contacts``, contacts must
+    satisfy the applicable feature cones. Degenerate closest-point offsets bypass the cones,
+    and cloth contained in a mesh or analytic primitive skips its own cone. Rows use the detector's
+    signed normal.
     """
     cid = wp.tid()
     row_world[cid] = -1
@@ -393,6 +575,8 @@ def _load_particle_contacts(
 
     # Full-surface mesh records with an unresolved inside/outside sign or without an active
     # particle serve penetration prevention only, so their rows stay unused
+    mesh_feature = int(-1)
+    degenerate_offset = bool(False)
     if cid < contacts_soft_contact_mesh_feature.shape[0]:
         mesh_feature = contacts_soft_contact_mesh_feature[cid][0]
         if mesh_feature >= 0:
@@ -405,6 +589,7 @@ def _load_particle_contacts(
                     active |= particle_flags[source_particle] & _PARTICLE_FLAG_ACTIVE
             if active == 0:
                 return
+            degenerate_offset = (mesh_feature & _MESH_FEATURE_DEGENERATE_OFFSET) != 0
 
     shape = contacts_soft_contact_shape[cid]
     if (
@@ -479,49 +664,82 @@ def _load_particle_contacts(
         row_status[cid] = ParticleContactStatus.MALFORMED
         return
 
-    # At nearly coincident closest points, small positional errors can rotate the derived
-    # normal arbitrarily, and a feature inside the collider recovers along its contact
-    # normal, so the filter keeps those contacts.
     separation = feature.position - collider.position
-    if (
-        filter_surface_contacts
-        and wp.length(separation) > normal_cone_filtering_min_distance
-        and wp.dot(normal, separation) > 0.0
-    ):
-        particle_verdict, particle_face_normal = classify_surface_contact(
-            source_particles, source_coefficients, -normal, particle_q, tri_indices, edge_indices, adjacency, face_side
-        )
-        if particle_verdict == CONTACT_CONE_OUTSIDE:
-            row_status[cid] = ParticleContactStatus.UNUSED
-            return
-        collider_verdict, collider_face_normal = _classify_collider_contact(
-            shape,
-            collider.body,
-            contacts_soft_contact_body_pos[cid],
-            normal,
-            data_bodies_q_i,
-            shape_transform,
-            shape_scale,
-            shape_source_ptr,
-            shape_tri_offset,
-            collider_position,
-            collider_tri_indices,
-            collider_edge_indices,
-            collider_adjacency,
-            collider_face_side,
-        )
-        # A collider point behind the particle surface recovers along its outward normal
-        if collider_verdict == CONTACT_CONE_OUTSIDE and particle_verdict != CONTACT_CONE_PENETRATING:
-            row_status[cid] = ParticleContactStatus.UNUSED
-            return
-        # A concave or penetrated feature presses along its face normal
-        if particle_verdict != CONTACT_CONE_INSIDE:
-            normal = -particle_face_normal
-        elif collider_verdict != CONTACT_CONE_INSIDE:
-            normal = collider_face_normal
+    signed_distance = wp.dot(normal, separation)
+    mesh_rule = bool(False)
+    inside = bool(False)
+    distance = float(0.0)
+    rigid_feature = _ColliderContactFeature()
+    rigid_feature.face = -1
+    if filter_surface_contacts and not degenerate_offset:
+        direction = normal
+        mesh_rule = mesh_feature >= 0 and shape_tri_offset[shape] >= 0
+        # Analytic contacts encode the geometric SDF sign in the surface projection along the
+        # detector normal. The row gap also includes thickness and does not determine containment.
+        inside = signed_distance < 0.0 and _is_analytic(shape_type[shape])
+        if (mesh_rule or inside) and has_soft_solids:
+            two_sided = (
+                surface_contact_side(
+                    source_particles,
+                    source_coefficients,
+                    -normal,
+                    particle_q,
+                    tri_indices,
+                    edge_indices,
+                    adjacency,
+                    face_side,
+                )
+                == 0
+            )
+            mesh_rule = mesh_rule and two_sided
+            inside = inside and two_sided
+        if mesh_rule:
+            distance = wp.length(separation)
+            if distance > _NORMAL_EPSILON:
+                direction = separation / distance
+                inside = (mesh_feature & _MESH_FEATURE_INSIDE) != 0
+            else:
+                # The detector provides the axis when the two points coincide.
+                degenerate_offset = True
+        if not degenerate_offset and not inside:
+            particle_verdict, _particle_face_normal = classify_surface_contact(
+                source_particles,
+                source_coefficients,
+                -direction,
+                particle_q,
+                tri_indices,
+                edge_indices,
+                adjacency,
+                face_side,
+            )
+            if particle_verdict == CONTACT_CONE_OUTSIDE:
+                return
+        if not degenerate_offset:
+            rigid_feature = _classify_collider_contact(
+                shape,
+                collider.body,
+                contacts_soft_contact_body_pos[cid],
+                direction,
+                inside,
+                mesh_rule,
+                data_bodies_q_i,
+                shape_transform,
+                shape_scale,
+                shape_source_ptr,
+                shape_tri_offset,
+                collider_position,
+                collider_tri_indices,
+                collider_edge_indices,
+                collider_adjacency,
+                collider_face_side,
+            )
+            if rigid_feature.verdict == CONTACT_CONE_OUTSIDE:
+                return
+            if mesh_rule and rigid_feature.side != 0 and ((rigid_feature.side < 0) != inside):
+                return
 
     dt = model_time_dt[feature.world]
-    gap = wp.dot(normal, feature.position - collider.position) - feature.radius - margin
+    gap = signed_distance - feature.radius - margin
     previous_normal_velocity = wp.dot(normal, feature.velocity - collider.velocity)
     velocity_target = compute_contact_velocity_target(
         gap, previous_normal_velocity, restitution, dt, stabilization_fraction, dead_zone
@@ -551,6 +769,80 @@ def _load_particle_contacts(
     row_bias[cid] = bias
     row_friction[cid] = friction
     row_status[cid] = ParticleContactStatus.ACTIVE
+    if (
+        mesh_rule
+        and rigid_feature.face >= 0
+        and contact_exits.heads
+        and _contact_has_dynamic_endpoint(
+            row_particle, row_coefficient, particle_inverse_weight, body_vector_index, cid, collider.body
+        )
+    ):
+        _insert_contact_exit(contact_exits, cid, source_particles, source_coefficients, rigid_feature, distance, inside)
+
+
+@wp.kernel
+def _prune_particle_contact_exits(
+    exits: _ContactExitLists,
+    row_shape: wp.array[wp.int32],
+    position: wp.array[wp.vec3f],
+    triangles: wp.array2d[wp.int32],
+    adjacency: MeshAdjacencyData,
+    face_side: wp.array[wp.float32],
+    row_status: wp.array[wp.int32],
+):
+    """Keep the nearer opposing exits before contact rows contribute to solve incidence."""
+    head = exits.heads[wp.tid()]
+    if head < 0 or exits.next[head] < 0:
+        return
+    has_inside = bool(False)
+    row = head
+    while row >= 0:
+        if exits.exits[row].signed_distance < 0.0:
+            has_inside = True
+            break
+        row = exits.next[row]
+    if not has_inside:
+        return
+
+    # One thread owns each list. Sorting by distance lets a row compete only
+    # with nearer rows that survived, independent of the order of the appends.
+    ordered = int(-1)
+    while head >= 0:
+        row = head
+        head = exits.next[row]
+        distance = wp.abs(exits.exits[row].signed_distance)
+        previous = int(-1)
+        current = ordered
+        while current >= 0 and wp.abs(exits.exits[current].signed_distance) < distance:
+            previous = current
+            current = exits.next[current]
+        exits.next[row] = current
+        if previous < 0:
+            ordered = row
+        else:
+            exits.next[previous] = row
+
+    row = ordered
+    while row >= 0:
+        candidate = exits.exits[row]
+        distance = wp.abs(candidate.signed_distance)
+        nearer = ordered
+        while nearer != row:
+            other = exits.exits[nearer]
+            if wp.abs(other.signed_distance) + CONTACT_NORMAL_DEGENERATE_EPS >= distance:
+                break
+            if (
+                row_status[nearer] == ParticleContactStatus.ACTIVE
+                and row_shape[nearer] == row_shape[row]
+                and other.support == candidate.support
+                and (other.signed_distance < 0.0 or candidate.signed_distance < 0.0)
+                and wp.dot(other.direction, candidate.direction) < -_CONE_SINE
+                and _exits_compete(candidate, other, distance, position, triangles, adjacency, face_side)
+            ):
+                row_status[row] = ParticleContactStatus.UNUSED
+                break
+            nearer = exits.next[nearer]
+        row = exits.next[row]
 
 
 @wp.kernel
@@ -716,12 +1008,9 @@ def _finish_particle_contacts(
     if row_status[row] != ParticleContactStatus.ACTIVE:
         return
     bid = row_body[row]
-    coupled = bid >= 0 and body_vector_index[bid] >= 0
-    for slot in range(4):
-        pid = row_particle[row, slot]
-        if pid >= 0 and wp.abs(row_coefficient[row, slot]) > PARTICLE_COEFFICIENT_TOLERANCE:
-            coupled = coupled or particle_inverse_weight[pid] > 0.0
-    if not coupled:
+    if not _contact_has_dynamic_endpoint(
+        row_particle, row_coefficient, particle_inverse_weight, body_vector_index, row, bid
+    ):
         row_status[row] = ParticleContactStatus.PRESCRIBED
         return
     wp.atomic_add(world_row_count, row_world[row], 1)

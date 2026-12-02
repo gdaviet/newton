@@ -5,8 +5,7 @@
 
 :class:`DeformableSelfContacts` detects the vertex-triangle and edge-edge proximity
 candidates of the deformable surfaces with VBD's triangle-mesh collision detector at the
-beginning of each time step, keeps those whose direction lies in the normal cones of
-the surface features on both sides (with the face normal of a concave feature), and
+beginning of each time step, filters them by the normal cones of their surface features, and
 writes them as particle contact rows after the rigid-soft
 rows. A vertex-triangle row couples the vertex with coefficient one and the triangle
 vertices with their negated barycentric coordinates; an edge-edge row couples the two
@@ -17,6 +16,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import numpy as np
 import warp as wp
 
 from .......geometry import ParticleFlags
@@ -34,9 +34,9 @@ from ..types import ParticleContactStatus
 from .contact_filter import (
     CONTACT_CONE_INSIDE,
     CONTACT_CONE_OUTSIDE,
-    CONTACT_CONE_PENETRATING,
     SOFT_CONTACT_GEOMETRY_EPSILON,
     classify_surface_contact,
+    surface_contact_side,
     surface_point_is_behind,
 )
 
@@ -81,30 +81,81 @@ class _SurfaceCollisionModel:
 
 
 @wp.func
-def _pair_normal(
-    first_verdict: int,
-    first_face_normal: wp.vec3,
-    second_verdict: int,
-    second_face_normal: wp.vec3,
+def _filter_pair_normal(
+    first_particles: wp.vec3i,
+    first_weights: wp.vec3,
+    second_particles: wp.vec3i,
+    second_weights: wp.vec3,
     normal: wp.vec3,
+    position: wp.array[wp.vec3],
+    tri_indices: wp.array2d[wp.int32],
+    edge_indices: wp.array2d[wp.int32],
+    adjacency: MeshAdjacencyData,
+    face_side: wp.array[wp.float32],
+    check_cones: bool,
 ):
-    """Select whether a self-contact keeps its row and the normal from the second towards the first primitive.
+    """Test raw offsets on one-sided pairs, then sign the response from the solid planes."""
+    second_side = surface_contact_side(
+        first_particles, first_weights, -normal, position, tri_indices, edge_indices, adjacency, face_side
+    )
+    first_side = surface_contact_side(
+        second_particles, second_weights, normal, position, tri_indices, edge_indices, adjacency, face_side
+    )
+    one_sided = first_side != 0 or second_side != 0
+    first_inside = first_side < 0
+    second_inside = second_side < 0
+    if not check_cones:
+        return True, -normal if first_inside or second_inside else normal
 
-    A penetrated feature keeps the contact along its outward normal whatever the other feature;
-    otherwise a feature outside its cone drops the contact, and a concave feature presses along
-    its face normal.
-    """
-    if first_verdict == CONTACT_CONE_PENETRATING:
-        return True, -first_face_normal
-    if second_verdict == CONTACT_CONE_PENETRATING:
-        return True, second_face_normal
+    # Exempt the contained feature when there is a single containing side.
+    first_verdict = CONTACT_CONE_INSIDE
+    second_verdict = CONTACT_CONE_INSIDE
+    first_face_normal = wp.vec3(0.0)
+    second_face_normal = wp.vec3(0.0)
+    if not first_inside or second_inside:
+        first_verdict, first_face_normal = classify_surface_contact(
+            first_particles,
+            first_weights,
+            -normal,
+            position,
+            tri_indices,
+            edge_indices,
+            adjacency,
+            face_side,
+            one_sided,
+        )
+    if not second_inside or first_inside:
+        second_verdict, second_face_normal = classify_surface_contact(
+            second_particles,
+            second_weights,
+            normal,
+            position,
+            tri_indices,
+            edge_indices,
+            adjacency,
+            face_side,
+            one_sided,
+        )
     if first_verdict == CONTACT_CONE_OUTSIDE or second_verdict == CONTACT_CONE_OUTSIDE:
         return False, normal
+    if one_sided:
+        return True, -normal if first_inside or second_inside else normal
     if first_verdict != CONTACT_CONE_INSIDE:
-        return True, -first_face_normal
-    if second_verdict != CONTACT_CONE_INSIDE:
-        return True, second_face_normal
-    return True, normal
+        replacement = -first_face_normal
+    elif second_verdict != CONTACT_CONE_INSIDE:
+        replacement = second_face_normal
+    else:
+        return True, normal
+    # Keep the already accepted axis if the replacement leaves either cone.
+    replacement_first, _face_normal = classify_surface_contact(
+        first_particles, first_weights, -replacement, position, tri_indices, edge_indices, adjacency, face_side
+    )
+    if replacement_first == CONTACT_CONE_OUTSIDE:
+        return True, normal
+    replacement_second, _face_normal = classify_surface_contact(
+        second_particles, second_weights, replacement, position, tri_indices, edge_indices, adjacency, face_side
+    )
+    return True, normal if replacement_second == CONTACT_CONE_OUTSIDE else replacement
 
 
 @wp.func
@@ -226,6 +277,7 @@ def _load_self_contacts(
     edge_indices: wp.array2d[wp.int32],
     adjacency: MeshAdjacencyData,
     face_side: wp.array[wp.float32],
+    particle_volume: wp.array[wp.int32],
     normal_cone_filtering: wp.bool,
     normal_cone_filtering_min_distance: wp.float32,
     newton_to_packed: wp.array[wp.int32],
@@ -282,50 +334,49 @@ def _load_self_contacts(
         if distance <= SOFT_CONTACT_GEOMETRY_EPSILON or distance >= margin + gap:
             return
         normal = difference / distance
-        if normal_cone_filtering and distance > normal_cone_filtering_min_distance:
-            # A pair facing across the interior of a soft body in the rest pose is no contact
-            rest_closest, rest_barycentric, _rest_feature = triangle_closest_point(
-                particle_q_rest[triangle_0],
-                particle_q_rest[triangle_1],
-                particle_q_rest[triangle_2],
-                particle_q_rest[vertex],
+        if normal_cone_filtering:
+            vertex_particles = wp.vec3i(vertex, -1, -1)
+            vertex_weights = wp.vec3(1.0, 0.0, 0.0)
+            triangle_particles = wp.vec3i(triangle_0, triangle_1, triangle_2)
+            same_volume = (
+                particle_volume
+                and particle_volume[vertex] >= 0
+                and particle_volume[vertex] == particle_volume[triangle_0]
             )
-            if surface_point_is_behind(
-                wp.vec3i(triangle_0, triangle_1, triangle_2),
-                rest_barycentric,
-                rest_closest,
-                particle_q_rest[vertex],
-                particle_q_rest,
-                tri_indices,
-                edge_indices,
-                adjacency,
-                face_side,
-            ) or surface_point_is_behind(
-                wp.vec3i(vertex, -1, -1),
-                wp.vec3(1.0, 0.0, 0.0),
-                particle_q_rest[vertex],
-                rest_closest,
-                particle_q_rest,
-                tri_indices,
-                edge_indices,
-                adjacency,
-                face_side,
-            ):
-                return
-            # Each feature is tested with the direction towards the other primitive; the normal
-            # points from the triangle towards the vertex.
-            vertex_verdict, vertex_face_normal = classify_surface_contact(
-                wp.vec3i(vertex, -1, -1),
-                wp.vec3(1.0, 0.0, 0.0),
-                -normal,
-                particle_q,
-                tri_indices,
-                edge_indices,
-                adjacency,
-                face_side,
-            )
-            triangle_verdict, triangle_face_normal = classify_surface_contact(
-                wp.vec3i(triangle_0, triangle_1, triangle_2),
+            if same_volume:
+                # Only intrabody pairs can face across the material in the rest pose.
+                rest_closest, rest_barycentric, _rest_feature = triangle_closest_point(
+                    particle_q_rest[triangle_0],
+                    particle_q_rest[triangle_1],
+                    particle_q_rest[triangle_2],
+                    particle_q_rest[vertex],
+                )
+                if surface_point_is_behind(
+                    triangle_particles,
+                    rest_barycentric,
+                    rest_closest,
+                    particle_q_rest[vertex],
+                    particle_q_rest,
+                    tri_indices,
+                    edge_indices,
+                    adjacency,
+                    face_side,
+                ) or surface_point_is_behind(
+                    vertex_particles,
+                    vertex_weights,
+                    particle_q_rest[vertex],
+                    rest_closest,
+                    particle_q_rest,
+                    tri_indices,
+                    edge_indices,
+                    adjacency,
+                    face_side,
+                ):
+                    return
+            keep, normal = _filter_pair_normal(
+                vertex_particles,
+                vertex_weights,
+                triangle_particles,
                 barycentric,
                 normal,
                 particle_q,
@@ -333,9 +384,7 @@ def _load_self_contacts(
                 edge_indices,
                 adjacency,
                 face_side,
-            )
-            keep, normal = _pair_normal(
-                vertex_verdict, vertex_face_normal, triangle_verdict, triangle_face_normal, normal
+                distance > normal_cone_filtering_min_distance,
             )
             if not keep:
                 return
@@ -396,67 +445,68 @@ def _load_self_contacts(
     point_0 = (1.0 - parameter_0) * particle_q[edge_0_vertex_0] + parameter_0 * particle_q[edge_0_vertex_1]
     point_1 = (1.0 - parameter_1) * particle_q[edge_1_vertex_0] + parameter_1 * particle_q[edge_1_vertex_1]
     normal = (point_0 - point_1) / distance
-    if normal_cone_filtering and distance > normal_cone_filtering_min_distance:
-        # A pair facing across the interior of a soft body in the rest pose is no contact
-        rest_closest = wp.closest_point_edge_edge(
-            particle_q_rest[edge_0_vertex_0],
-            particle_q_rest[edge_0_vertex_1],
-            particle_q_rest[edge_1_vertex_0],
-            particle_q_rest[edge_1_vertex_1],
-            edge_parallel_epsilon,
+    if normal_cone_filtering:
+        particles_0 = wp.vec3i(edge_0_vertex_0, edge_0_vertex_1, -1)
+        weights_0 = wp.vec3(1.0 - parameter_0, parameter_0, 0.0)
+        particles_1 = wp.vec3i(edge_1_vertex_0, edge_1_vertex_1, -1)
+        weights_1 = wp.vec3(1.0 - parameter_1, parameter_1, 0.0)
+        same_volume = (
+            particle_volume
+            and particle_volume[edge_0_vertex_0] >= 0
+            and particle_volume[edge_0_vertex_0] == particle_volume[edge_1_vertex_0]
         )
-        rest_parameter_0 = rest_closest[0]
-        rest_parameter_1 = rest_closest[1]
-        rest_point_0 = (1.0 - rest_parameter_0) * particle_q_rest[edge_0_vertex_0] + rest_parameter_0 * particle_q_rest[
-            edge_0_vertex_1
-        ]
-        rest_point_1 = (1.0 - rest_parameter_1) * particle_q_rest[edge_1_vertex_0] + rest_parameter_1 * particle_q_rest[
-            edge_1_vertex_1
-        ]
-        if surface_point_is_behind(
-            wp.vec3i(edge_0_vertex_0, edge_0_vertex_1, -1),
-            wp.vec3(1.0 - rest_parameter_0, rest_parameter_0, 0.0),
-            rest_point_0,
-            rest_point_1,
-            particle_q_rest,
-            tri_indices,
-            edge_indices,
-            adjacency,
-            face_side,
-        ) or surface_point_is_behind(
-            wp.vec3i(edge_1_vertex_0, edge_1_vertex_1, -1),
-            wp.vec3(1.0 - rest_parameter_1, rest_parameter_1, 0.0),
-            rest_point_1,
-            rest_point_0,
-            particle_q_rest,
-            tri_indices,
-            edge_indices,
-            adjacency,
-            face_side,
-        ):
-            return
-        # The normal points from edge 1 towards edge 0, so edge 0 sees the other edge along its opposite
-        verdict_0, face_normal_0 = classify_surface_contact(
-            wp.vec3i(edge_0_vertex_0, edge_0_vertex_1, -1),
-            wp.vec3(1.0 - parameter_0, parameter_0, 0.0),
-            -normal,
-            particle_q,
-            tri_indices,
-            edge_indices,
-            adjacency,
-            face_side,
-        )
-        verdict_1, face_normal_1 = classify_surface_contact(
-            wp.vec3i(edge_1_vertex_0, edge_1_vertex_1, -1),
-            wp.vec3(1.0 - parameter_1, parameter_1, 0.0),
+        if same_volume:
+            # Only intrabody pairs can face across the material in the rest pose.
+            rest_closest = wp.closest_point_edge_edge(
+                particle_q_rest[edge_0_vertex_0],
+                particle_q_rest[edge_0_vertex_1],
+                particle_q_rest[edge_1_vertex_0],
+                particle_q_rest[edge_1_vertex_1],
+                edge_parallel_epsilon,
+            )
+            rest_parameter_0 = rest_closest[0]
+            rest_parameter_1 = rest_closest[1]
+            rest_point_0 = (1.0 - rest_parameter_0) * particle_q_rest[
+                edge_0_vertex_0
+            ] + rest_parameter_0 * particle_q_rest[edge_0_vertex_1]
+            rest_point_1 = (1.0 - rest_parameter_1) * particle_q_rest[
+                edge_1_vertex_0
+            ] + rest_parameter_1 * particle_q_rest[edge_1_vertex_1]
+            if surface_point_is_behind(
+                particles_0,
+                wp.vec3(1.0 - rest_parameter_0, rest_parameter_0, 0.0),
+                rest_point_0,
+                rest_point_1,
+                particle_q_rest,
+                tri_indices,
+                edge_indices,
+                adjacency,
+                face_side,
+            ) or surface_point_is_behind(
+                particles_1,
+                wp.vec3(1.0 - rest_parameter_1, rest_parameter_1, 0.0),
+                rest_point_1,
+                rest_point_0,
+                particle_q_rest,
+                tri_indices,
+                edge_indices,
+                adjacency,
+                face_side,
+            ):
+                return
+        keep, normal = _filter_pair_normal(
+            particles_0,
+            weights_0,
+            particles_1,
+            weights_1,
             normal,
             particle_q,
             tri_indices,
             edge_indices,
             adjacency,
             face_side,
+            distance > normal_cone_filtering_min_distance,
         )
-        keep, normal = _pair_normal(verdict_0, face_normal_0, verdict_1, face_normal_1, normal)
         if not keep:
             return
     _write_self_contact(
@@ -510,8 +560,8 @@ class DeformableSelfContacts:
         stabilization_fraction: Fraction of the separation deficit recovered in one step.
         max_separation_velocity: Largest normal velocity that recovers the separation [m/s].
         normal_cone_filtering: Whether to keep only the candidates in the normal cones of their surface features.
-        normal_cone_filtering_min_distance: Separation below which the candidates bypass the normal-cone
-            filter [m].
+        normal_cone_filtering_min_distance: Closest-point separation at or below which the cone filter
+            is bypassed [m].
         record_triangle_distances: Whether the detector reduces the smallest vertex distance of each triangle.
         face_side: Side of each surface triangle (zero for cloth, outward sign for a soft body boundary),
             or ``None`` for two-sided triangles.
@@ -542,6 +592,17 @@ class DeformableSelfContacts:
             face_side = wp.zeros(model.tri_count, dtype=wp.float32, device=self.device)
         self.face_side = face_side
         """Side of each surface triangle; zero for a two-sided triangle."""
+        particle_volume = np.empty(0, dtype=np.int32)
+        if model.tet_count:
+            particle_volume = np.full(model.particle_count, -1, dtype=np.int32)
+            # Tetrahedra without builder volume metadata share a fallback ID.
+            particle_volume[model.soft_mesh_adjacency.tet_indices] = len(model.volume_label)
+            if model.volume_label:
+                for volume, (start, end) in enumerate(
+                    zip(model.volume_particle_start.numpy(), model.volume_particle_end.numpy(), strict=True)
+                ):
+                    particle_volume[start:end] = volume
+        self.particle_volume = wp.array(particle_volume, dtype=wp.int32, device=self.device)
         self.margin = float(margin)
         self.gap = float(gap)
         self.edge_parallel_epsilon = float(edge_parallel_epsilon)
@@ -638,6 +699,7 @@ class DeformableSelfContacts:
                 self.edge_indices,
                 self.adjacency,
                 self.face_side,
+                self.particle_volume,
                 self.normal_cone_filtering,
                 self.normal_cone_filtering_min_distance,
                 newton_to_packed,
