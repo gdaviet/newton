@@ -414,6 +414,7 @@ class Example:
         canopy_radial_resolution = 10
         canopy_angular_resolution = 48
         canopy_radius = 0.8
+        canopy_particle_radius = 0.01
         pelvis_position = builder.body_q[self.robot_root_body].p
         canopy_height = float(pelvis_position[2]) + 1.65
         canopy_vertices, canopy_indices, openings = _create_canopy_mesh(
@@ -438,7 +439,7 @@ class Example:
             tri_kd=5.0,
             edge_ke=0.01,
             edge_kd=0.001,
-            particle_radius=0.01,
+            particle_radius=canopy_particle_radius,
             validate_mesh=True,
             label="parachute_canopy",
         )
@@ -606,14 +607,18 @@ class Example:
         self.model.soft_contact_mu = 0.9
         self.model.joint_friction.zero_()
 
+        # Two canopy surfaces touch at one particle diameter of separation.
+        self_contact_margin = 2.0 * canopy_particle_radius
+        self_contact_gap = canopy_particle_radius
+        self_contact_exclusion_rings = 2
         if self.solver_type == "vbd":
             self.solver = newton.solvers.SolverVBD(
                 self.model,
                 iterations=args.max_iterations,
                 particle_enable_self_contact=True,
-                particle_self_contact_margin=0.02,
-                particle_self_contact_gap=0.01,
-                particle_topological_contact_filter_threshold=2,
+                particle_self_contact_margin=self_contact_margin,
+                particle_self_contact_gap=self_contact_gap,
+                particle_topological_contact_filter_threshold=self_contact_exclusion_rings,
                 rigid_body_contact_buffer_size=256,
                 rigid_body_particle_contact_buffer_size=1024,
             )
@@ -628,6 +633,9 @@ class Example:
             solver_config.lox.deformable_preconditioner = args.deformable_preconditioner
             solver_config.lox.deformable_cr_iterations = args.deformable_cr_iterations
             solver_config.lox.deformable_enable_self_contact = True
+            solver_config.lox.deformable_self_contact_margin = self_contact_margin
+            solver_config.lox.deformable_self_contact_gap = self_contact_gap
+            solver_config.lox.deformable_self_contact_topological_filter_threshold = self_contact_exclusion_rings
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
 
         self.air_velocity = wp.vec3(-float(args.backward_wind_speed), 0.0, float(args.air_speed))
