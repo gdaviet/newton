@@ -23,7 +23,14 @@ from .......geometry.types import GeoType
 from .......utils.mesh import MeshAdjacency
 from ....core.materials import MaterialMixMode
 from ....core.types import vec6f
-from .contact_kernels import _finish_particle_contacts, _load_particle_attachments, _load_particle_contacts
+from .contact_kernels import (
+    _ContactExit,
+    _ContactExitLists,
+    _finish_particle_contacts,
+    _load_particle_attachments,
+    _load_particle_contacts,
+    _prune_particle_contact_exits,
+)
 
 if TYPE_CHECKING:
     from .......sim import Contacts, Model
@@ -68,6 +75,7 @@ class ColliderMeshTopology:
         tri_offset = np.full(max(shape_count, 1), -1, dtype=np.int32)
         positions = []
         triangles = []
+        sides = []
         vertex_count = 0
         triangle_count = 0
         if include_shapes and shape_count > 0:
@@ -89,12 +97,17 @@ class ColliderMeshTopology:
                 tri_offset[shape] = triangle_count
                 positions.append(points)
                 triangles.append(indices + vertex_count)
+                sides.append(
+                    np.full(len(indices), -1.0 if np.prod(shape_scale[shape]) < 0.0 else 1.0, dtype=np.float32)
+                )
                 vertex_count += len(points)
                 triangle_count += len(indices)
-        if not triangles:
+        self.has_mesh = bool(triangles)
+        if not self.has_mesh:
             # A placeholder triangle keeps the arrays valid; no shape addresses it
             positions.append(np.eye(3, dtype=np.float32))
             triangles.append(np.array([[0, 1, 2]], dtype=np.int32))
+            sides.append(np.ones(1, dtype=np.float32))
         positions = np.concatenate(positions)
         triangles = np.concatenate(triangles)
         adjacency = MeshAdjacency(tri_indices=triangles).init_vertex_adjacency(len(positions))
@@ -108,8 +121,8 @@ class ColliderMeshTopology:
         """Vertex, edge, and triangle adjacency of the concatenated collider meshes."""
         self.shape_tri_offset = wp.array(tri_offset, dtype=wp.int32, device=device)
         """First triangle of each collider mesh shape, or ``-1`` for the other shapes."""
-        self.face_side = wp.ones(len(triangles), dtype=wp.float32, device=device)
-        """Side of each collider triangle; the collider meshes are wound outwards."""
+        self.face_side = wp.array(np.concatenate(sides), dtype=wp.float32, device=device)
+        """Outward side of each collider triangle, including reflected shape scales."""
 
 
 class DeformableContacts:
@@ -125,11 +138,9 @@ class DeformableContacts:
         particle_world: World of each packed particle.
         friction_mix_mode: Mixing of the soft contact and shape friction coefficients.
         restitution_mix_mode: Mixing of the soft contact and shape restitution coefficients.
-        rigid_normal_cone_filtering: Whether to keep only the full-surface rigid-soft contacts whose
-            direction lies in the normal cones of the features of both primitives, with the face
-            normal of a concave feature.
-        normal_cone_filtering_min_distance: Separation below which the contacts bypass the normal-cone
-            filter [m].
+        rigid_normal_cone_filtering: Whether to filter full-surface rigid-soft contacts by the
+            feature cones and retain nearer exits for opposing rigid-cloth rows. Kept rows use
+            the detected contact axis.
         collider_topology: Collider mesh topology of the rigid side of the filter, or ``None`` to classify
             the particle side only.
         face_side: Side of each particle surface triangle (zero for cloth, outward sign for a soft body
@@ -147,7 +158,6 @@ class DeformableContacts:
         friction_mix_mode: MaterialMixMode = MaterialMixMode.AVERAGE,
         restitution_mix_mode: MaterialMixMode = MaterialMixMode.MIN,
         rigid_normal_cone_filtering: bool = False,
-        normal_cone_filtering_min_distance: float = 1.0e-4,
         collider_topology: ColliderMeshTopology | None = None,
         face_side: wp.array[wp.float32] | None = None,
     ):
@@ -161,7 +171,6 @@ class DeformableContacts:
         self.friction_mix_mode = int(friction_mix_mode)
         self.restitution_mix_mode = int(restitution_mix_mode)
         self.rigid_normal_cone_filtering = rigid_normal_cone_filtering
-        self.normal_cone_filtering_min_distance = normal_cone_filtering_min_distance
         self.soft_friction = float(model.soft_contact_mu)
         self.soft_restitution = float(model.soft_contact_restitution)
         if not np.isfinite(self.soft_friction) or self.soft_friction < 0.0:
@@ -178,6 +187,13 @@ class DeformableContacts:
         self._empty_tri_indices = wp.empty((0, 3), dtype=wp.int32, device=self.device)
         self._empty_body_com = wp.empty(0, dtype=wp.vec3f, device=self.device)
         self._empty_mesh_features = wp.empty(0, dtype=wp.vec3i, device=self.device)
+        exit_capacity = rows.rigid_capacity if rigid_normal_cone_filtering and collider_topology.has_mesh else 0
+        self._contact_exits = _ContactExitLists()
+        self._contact_exits.heads = wp.empty(
+            model.particle_count if exit_capacity else 0, dtype=wp.int32, device=self.device
+        )
+        self._contact_exits.next = wp.empty(exit_capacity, dtype=wp.int32, device=self.device)
+        self._contact_exits.exits = wp.empty(exit_capacity, dtype=_ContactExit, device=self.device)
 
     ###
     # Properties
@@ -198,6 +214,7 @@ class DeformableContacts:
         particle_q: wp.array[wp.vec3f],
         particle_qd: wp.array[wp.vec3f],
         particle_inverse_weight: wp.array[wp.float32],
+        body_vector_index: wp.array[wp.int32],
         time_step: wp.array[wp.float32],
         stabilization_fraction: float,
         dead_zone: float,
@@ -209,6 +226,7 @@ class DeformableContacts:
             particle_q: Begin-step particle positions [m].
             particle_qd: Begin-step particle velocities [m/s].
             particle_inverse_weight: Inverse weight of each packed particle; zero for prescribed particles.
+            body_vector_index: Packed index of the first degree of freedom of each dynamic rigid body.
             time_step: Time step of each world [s].
             stabilization_fraction: Fraction of the contact penetration corrected in one step.
             dead_zone: Symmetric contact distance dead zone of the stabilization [m].
@@ -232,6 +250,9 @@ class DeformableContacts:
         if mesh_features is None:
             mesh_features = self._empty_mesh_features
         topology = self.collider_topology
+        prune_exits = filter_surface_contacts and self._contact_exits.heads.shape[0] > 0
+        if prune_exits:
+            self._contact_exits.heads.fill_(-1)
         capacity = min(rows.rigid_capacity, contacts.soft_contact_max)
         if capacity < rows.rigid_capacity:
             rows.status[capacity : rows.rigid_capacity].zero_()
@@ -261,7 +282,8 @@ class DeformableContacts:
                 model.shape_transform,
                 model.shape_scale,
                 filter_surface_contacts,
-                self.normal_cone_filtering_min_distance,
+                model.tet_count > 0,
+                self._contact_exits,
                 particle_q,
                 particle_qd,
                 model.particle_radius,
@@ -269,6 +291,8 @@ class DeformableContacts:
                 self.newton_to_packed,
                 self.particle_world,
                 particle_inverse_weight,
+                body_vector_index,
+                model.shape_type,
                 model.shape_body,
                 model.shape_world,
                 model.shape_margin,
@@ -302,6 +326,21 @@ class DeformableContacts:
             ],
             device=self.device,
         )
+        if prune_exits:
+            wp.launch(
+                _prune_particle_contact_exits,
+                dim=self._contact_exits.heads.shape[0],
+                inputs=[
+                    self._contact_exits,
+                    rows.shape,
+                    topology.position,
+                    topology.tri_indices,
+                    topology.adjacency,
+                    topology.face_side,
+                ],
+                outputs=[rows.status],
+                device=self.device,
+            )
 
     def load_attachments(
         self,

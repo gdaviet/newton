@@ -1593,18 +1593,24 @@ class LOXSolverConfig:
     """Whether to keep only the self-contacts whose direction lies in the normal cones of the surface features of
     both primitives.
 
-    A contact on a concave feature, such as a crease edge or a pit vertex, keeps the face normal of that feature.
+    For one-sided features, the cones use the raw closest-point offset. When only one feature
+    contains the other, the contained feature skips the cone test. The solid boundary planes sign
+    the response. A concave feature can supply its face normal for a pair of two-sided features.
     """
 
-    deformable_enable_rigid_contact_normal_cone_filtering: bool = False
+    deformable_enable_rigid_contact_normal_cone_filtering: bool = True
     """Whether to keep only the full-surface rigid-soft contacts whose direction lies in the normal cones of the
     particle feature and of the collider mesh feature.
 
-    A contact on a concave feature keeps the face normal of that feature; analytic colliders admit every direction.
+    Mesh-cloth rows test the raw closest-point offset. A cloth feature inside a rigid mesh skips its
+    cone test. The rigid feature's local side must agree with the detector, and nearer opposed
+    exits take precedence. Kept rows use the detector's signed normal. Detector-marked degenerate
+    offsets bypass the cone checks. Analytic colliders admit every direction on the collider side.
+    For analytic primitives, the signed geometric distance identifies contained cloth features.
     """
 
     deformable_normal_cone_filtering_min_distance: float = 1.0e-4
-    """Separation below which the contacts bypass the normal-cone filters [m]."""
+    """Closest-point separation at or below which self-contacts bypass the normal-cone filter [m]."""
 
     deformable_self_contact_margin: float = 0.2
     """Detection margin and target separation of the self-contacts [m]."""

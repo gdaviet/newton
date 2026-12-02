@@ -9,13 +9,10 @@ closest point on one primitive, with a small angular tolerance:
 - *inside*: the direction lies in the normal cone of the feature; the contact keeps its
   closest-point direction.
 - *outside*: the direction leaves the cone through a convex or flat part of the surface, so a
-  neighboring feature holds the closest point; the contact is dropped.
+  neighboring feature holds the closest point.
 - *concave*: the direction leaves the cone only through concave parts of the surface, where the
-  closest point legitimately rests on the feature; the contact keeps the incident face normal
-  closest to its direction.
-- *penetrating*: the other primitive lies behind a one-sided feature; the contact keeps the
-  outward normal of the incident face it exits through, which opposes moving further inside
-  and admits moving out.
+  closest point legitimately rests on the feature. The classifier returns the incident face
+  normal closest to the direction.
 
 An edge is concave on the side whose faces both rise towards the direction. A vertex is
 concave when every incident edge that rises towards the direction is a concave edge; a
@@ -38,6 +35,7 @@ from .......utils.mesh import (
     get_vertex_num_adjacent_edges,
     get_vertex_num_adjacent_faces,
 )
+from ....core.math import FLOAT32_EPS
 
 ###
 # Module interface
@@ -47,10 +45,10 @@ __all__ = [
     "CONTACT_CONE_CONCAVE",
     "CONTACT_CONE_INSIDE",
     "CONTACT_CONE_OUTSIDE",
-    "CONTACT_CONE_PENETRATING",
     "SOFT_CONTACT_GEOMETRY_EPSILON",
     "classify_surface_contact",
     "find_surface_edge",
+    "surface_contact_side",
     "surface_face_sides",
     "surface_point_is_behind",
 ]
@@ -76,13 +74,10 @@ CONTACT_CONE_OUTSIDE = wp.constant(1)
 CONTACT_CONE_CONCAVE = wp.constant(2)
 """The contact direction leaves the normal cone of its feature only through concave parts of the surface."""
 
-CONTACT_CONE_PENETRATING = wp.constant(3)
-"""The other primitive lies behind a one-sided feature."""
-
 SOFT_CONTACT_GEOMETRY_EPSILON = wp.constant(1.0e-12)
 """Length below which a direction or a normal is degenerate."""
 
-_CONE_TOLERANCE = math.radians(5.0)
+_CONE_TOLERANCE = math.radians(1.0)
 """Angular tolerance of every normal cone [rad]."""
 
 _CONE_SINE = wp.constant(math.sin(_CONE_TOLERANCE))
@@ -170,13 +165,10 @@ def _side_normal(
 
 
 @wp.func
-def _opposite_vertex(face: int, vertex_0: int, vertex_1: int, tri_indices: wp.array2d[wp.int32]) -> int:
-    """Return the vertex of a triangle opposite one of its edges."""
-    for corner in range(3):
-        vertex = tri_indices[face, corner]
-        if vertex != vertex_0 and vertex != vertex_1:
-            return vertex
-    return -1
+def _edge_inward(start: wp.vec3, tangent: wp.vec3, opposite: wp.vec3) -> wp.vec3:
+    """Return the unit direction perpendicular to the edge and into the incident triangle."""
+    offset = opposite - start
+    return wp.normalize(offset - wp.dot(offset, tangent) * tangent)
 
 
 @wp.func
@@ -269,7 +261,7 @@ def _feature_face_count(kind: int, index: int, adjacency: MeshAdjacencyData) -> 
 
 
 @wp.func
-def _feature_exit(
+def _feature_side(
     kind: int,
     index: int,
     direction: wp.vec3,
@@ -278,39 +270,69 @@ def _feature_exit(
     edge_indices: wp.array2d[wp.int32],
     adjacency: MeshAdjacencyData,
     face_side: wp.array[wp.float32],
-):
-    """Return whether a one-sided feature has the direction behind it, and the outward face normal to exit along.
+) -> int:
+    """Return the side of a one-sided feature along a direction.
 
     The direction is behind a face when it leaves the face plane inwards; behind a convex edge
     or a vertex when it is behind every incident face, and behind a concave edge when it is
-    behind either face. The exit normal is the outward face normal most opposed to the direction.
+    behind either face.
     """
-    one_sided = bool(True)
     found = bool(False)
     behind_all = bool(True)
     behind_any = bool(False)
-    exit_normal = wp.vec3(0.0)
-    best = float(-2.0)
     for slot in range(_feature_face_count(kind, index, adjacency)):
         face = _feature_face(kind, index, slot, adjacency)
         if face >= 0:
             found = True
             if face_side[face] == 0.0:
-                one_sided = False
+                return 0
             normal = _side_normal(face, direction, position, tri_indices, face_side)
-            alignment = wp.dot(normal, direction)
-            if alignment < 0.0:
+            if wp.dot(normal, direction) < 0.0:
                 behind_any = True
             else:
                 behind_all = False
-            if -alignment > best:
-                best = -alignment
-                exit_normal = normal
+    if not found:
+        return 0
     behind = behind_all
-    if kind == _FEATURE_EDGE and one_sided:
+    if kind == _FEATURE_EDGE:
         if _edge_is_concave(index, direction, position, tri_indices, edge_indices, adjacency, face_side):
             behind = behind_any
-    return found and one_sided and behind, exit_normal
+    return -1 if behind else 1
+
+
+@wp.func
+def _interior_edge_fold(
+    face_0: int,
+    face_1: int,
+    inward_0: wp.vec3,
+    inward_1: wp.vec3,
+    direction: wp.vec3,
+    position: wp.array[wp.vec3],
+    tri_indices: wp.array2d[wp.int32],
+    face_side: wp.array[wp.float32],
+):
+    """Return the oriented face normals, their unit average, and concavity."""
+    normal_0 = _face_normal(face_0, position, tri_indices)
+    normal_1 = _face_normal(face_1, position, tri_indices)
+    # Adjacent faces have consistent winding, so the sum defines the edge axis.
+    axis = normal_0 + normal_1
+    axis_length = wp.length(axis)
+    if axis_length <= SOFT_CONTACT_GEOMETRY_EPSILON:
+        return normal_0, normal_1, wp.vec3(0.0), False
+    axis /= axis_length
+    side = face_side[face_0]
+    if side == 0.0:
+        side = face_side[face_1]
+    if side == 0.0:
+        alignment = wp.dot(axis, direction)
+        side = wp.where(alignment < 0.0, -1.0, 1.0)
+        if wp.abs(alignment) <= FLOAT32_EPS:
+            # At the side tie, winding cannot decide whether a two-sided edge is concave.
+            return side * normal_0, side * normal_1, side * axis, False
+    axis *= side
+    # Concavity is measured in the plane perpendicular to the shared edge.
+    concave = wp.min(wp.dot(axis, inward_0), wp.dot(axis, inward_1)) > _CONE_SINE
+    return side * normal_0, side * normal_1, axis, concave
 
 
 @wp.func
@@ -323,29 +345,19 @@ def _edge_is_concave(
     adjacency: MeshAdjacencyData,
     face_side: wp.array[wp.float32],
 ) -> bool:
-    """Whether both faces of an interior edge rise towards the outside of the edge on the contact side."""
+    """Whether both faces of an interior edge rise towards the contact side."""
     face_0 = adjacency.edge_tri_indices[edge, 0]
     face_1 = adjacency.edge_tri_indices[edge, 1]
     if face_0 < 0 or face_1 < 0:
         return False
-    vertex_0 = edge_indices[edge, 2]
-    vertex_1 = edge_indices[edge, 3]
-    axis = _side_normal(face_0, direction, position, tri_indices, face_side) + _side_normal(
-        face_1, direction, position, tri_indices, face_side
+    start = position[edge_indices[edge, 2]]
+    tangent = wp.normalize(position[edge_indices[edge, 3]] - start)
+    inward_0 = _edge_inward(start, tangent, position[edge_indices[edge, 0]])
+    inward_1 = _edge_inward(start, tangent, position[edge_indices[edge, 1]])
+    _normal_0, _normal_1, _axis, concave = _interior_edge_fold(
+        face_0, face_1, inward_0, inward_1, direction, position, tri_indices, face_side
     )
-    axis_length = wp.length(axis)
-    if axis_length <= SOFT_CONTACT_GEOMETRY_EPSILON:
-        return False
-    axis /= axis_length
-    midpoint = 0.5 * (position[vertex_0] + position[vertex_1])
-    for side in range(2):
-        face = face_0
-        if side == 1:
-            face = face_1
-        offset = position[_opposite_vertex(face, vertex_0, vertex_1, tri_indices)] - midpoint
-        if wp.dot(axis, offset) <= _CONE_SINE * wp.length(offset):
-            return False
-    return True
+    return concave
 
 
 @wp.func
@@ -357,6 +369,7 @@ def _classify_vertex(
     edge_indices: wp.array2d[wp.int32],
     adjacency: MeshAdjacencyData,
     face_side: wp.array[wp.float32],
+    geometric_only: bool,
 ):
     """Classify a direction against the polar cone of the edges of a vertex."""
     rising = bool(False)
@@ -371,10 +384,20 @@ def _classify_vertex(
             offset = position[other] - position[vertex]
             if wp.dot(direction, offset) > _CONE_SINE * wp.length(offset):
                 # A rising convex or flat edge holds points closer than the vertex
-                if not _edge_is_concave(edge, direction, position, tri_indices, edge_indices, adjacency, face_side):
+                if geometric_only or not _edge_is_concave(
+                    edge, direction, position, tri_indices, edge_indices, adjacency, face_side
+                ):
                     return CONTACT_CONE_OUTSIDE, wp.vec3(0.0)
                 rising = True
+    if geometric_only:
+        return CONTACT_CONE_INSIDE, wp.vec3(0.0)
     if not rising:
+        # A flat one-sided vertex passes the edge tests from either side.
+        side = _feature_side(
+            _FEATURE_VERTEX, vertex, direction, position, tri_indices, edge_indices, adjacency, face_side
+        )
+        if side < 0:
+            return CONTACT_CONE_OUTSIDE, wp.vec3(0.0)
         return CONTACT_CONE_INSIDE, wp.vec3(0.0)
     best = wp.vec3(0.0)
     best_alignment = float(-2.0)
@@ -398,43 +421,55 @@ def _classify_edge(
     edge_indices: wp.array2d[wp.int32],
     adjacency: MeshAdjacencyData,
     face_side: wp.array[wp.float32],
+    geometric_only: bool,
 ):
-    """Classify a direction against the dihedral cone of an edge, or the half-space of a boundary edge."""
+    """Classify a direction using the departing directions of the incident triangles."""
     face_0 = adjacency.edge_tri_indices[edge, 0]
     face_1 = adjacency.edge_tri_indices[edge, 1]
-    vertex_0 = edge_indices[edge, 2]
-    vertex_1 = edge_indices[edge, 3]
     if face_0 < 0 and face_1 < 0:
         return CONTACT_CONE_INSIDE, wp.vec3(0.0)
-    if face_0 < 0 or face_1 < 0:
-        # A boundary edge admits every direction that does not point into its face
-        face = wp.max(face_0, face_1)
-        tangent = wp.normalize(position[vertex_1] - position[vertex_0])
-        inward = position[_opposite_vertex(face, vertex_0, vertex_1, tri_indices)] - position[vertex_0]
-        inward -= wp.dot(inward, tangent) * tangent
-        if wp.dot(direction, inward) > _CONE_SINE * wp.length(inward):
-            return CONTACT_CONE_OUTSIDE, wp.vec3(0.0)
-        return CONTACT_CONE_INSIDE, wp.vec3(0.0)
-    normal_0 = _side_normal(face_0, direction, position, tri_indices, face_side)
-    normal_1 = _side_normal(face_1, direction, position, tri_indices, face_side)
-    if _edge_is_concave(edge, direction, position, tri_indices, edge_indices, adjacency, face_side):
-        best = normal_0
-        if wp.dot(normal_1, direction) > wp.dot(normal_0, direction):
-            best = normal_1
-        if wp.dot(best, direction) <= 0.0:
-            return CONTACT_CONE_OUTSIDE, wp.vec3(0.0)
-        return CONTACT_CONE_CONCAVE, best
-    axis = normal_0 + normal_1
-    axis_length = wp.length(axis)
-    if axis_length <= SOFT_CONTACT_GEOMETRY_EPSILON:
-        return CONTACT_CONE_INSIDE, wp.vec3(0.0)
-    axis /= axis_length
-    # Expand the half angle of the dihedral cone by the tolerance
-    cosine = wp.clamp(wp.dot(axis, normal_0), -1.0, 1.0)
-    sine = wp.sqrt(wp.max(0.0, 1.0 - cosine * cosine))
-    if wp.dot(axis, direction) < cosine * _CONE_COSINE - sine * _CONE_SINE:
+    start = position[edge_indices[edge, 2]]
+    tangent = wp.normalize(position[edge_indices[edge, 3]] - start)
+    if wp.abs(wp.dot(direction, tangent)) > _CONE_SINE:
         return CONTACT_CONE_OUTSIDE, wp.vec3(0.0)
-    return CONTACT_CONE_INSIDE, wp.vec3(0.0)
+    if face_0 < 0 or face_1 < 0:
+        # A sole incident triangle gives a 180-degree fan centered on its outward co-normal.
+        face = wp.max(face_0, face_1)
+        slot = wp.where(face_0 >= 0, 0, 1)
+        inward = _edge_inward(start, tangent, position[edge_indices[edge, slot]])
+        if wp.dot(direction, inward) > _CONE_SINE:
+            return CONTACT_CONE_OUTSIDE, wp.vec3(0.0)
+        side = face_side[face]
+        if (
+            not geometric_only
+            and side != 0.0
+            and side * wp.dot(direction, _face_normal(face, position, tri_indices)) < -_CONE_SINE
+        ):
+            return CONTACT_CONE_OUTSIDE, wp.vec3(0.0)
+        return CONTACT_CONE_INSIDE, wp.vec3(0.0)
+    inward_0 = _edge_inward(start, tangent, position[edge_indices[edge, 0]])
+    inward_1 = _edge_inward(start, tangent, position[edge_indices[edge, 1]])
+    rises = wp.max(wp.dot(direction, inward_0), wp.dot(direction, inward_1)) > _CONE_SINE
+    if geometric_only:
+        return wp.where(rises, CONTACT_CONE_OUTSIDE, CONTACT_CONE_INSIDE), wp.vec3(0.0)
+    if not rises and face_side[face_0] == 0.0 and face_side[face_1] == 0.0:
+        return CONTACT_CONE_INSIDE, wp.vec3(0.0)
+    normal_0, normal_1, axis, concave = _interior_edge_fold(
+        face_0, face_1, inward_0, inward_1, direction, position, tri_indices, face_side
+    )
+    if not rises:
+        # The geometric cone of a reentrant one-sided edge can point into the solid.
+        if wp.dot(axis, direction) < -_CONE_SINE:
+            return CONTACT_CONE_OUTSIDE, wp.vec3(0.0)
+        return CONTACT_CONE_INSIDE, wp.vec3(0.0)
+    if not concave:
+        return CONTACT_CONE_OUTSIDE, wp.vec3(0.0)
+    best = normal_0
+    if wp.dot(normal_1, direction) > wp.dot(normal_0, direction):
+        best = normal_1
+    if wp.dot(best, direction) <= 0.0:
+        return CONTACT_CONE_OUTSIDE, wp.vec3(0.0)
+    return CONTACT_CONE_CONCAVE, best
 
 
 @wp.func
@@ -444,9 +479,13 @@ def _classify_face(
     position: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
     face_side: wp.array[wp.float32],
+    geometric_only: bool,
 ):
     """Classify a direction against the normal of a face."""
-    alignment = wp.dot(_side_normal(face, direction, position, tri_indices, face_side), direction)
+    if geometric_only:
+        alignment = wp.abs(wp.dot(_face_normal(face, position, tri_indices), direction))
+    else:
+        alignment = wp.dot(_side_normal(face, direction, position, tri_indices, face_side), direction)
     if alignment < _CONE_COSINE:
         return CONTACT_CONE_OUTSIDE, wp.vec3(0.0)
     return CONTACT_CONE_INSIDE, wp.vec3(0.0)
@@ -462,6 +501,7 @@ def classify_surface_contact(
     edge_indices: wp.array2d[wp.int32],
     adjacency: MeshAdjacencyData,
     face_side: wp.array[wp.float32],
+    geometric_only: bool = False,
 ):
     """Classify a contact direction against the feature of a surface point.
 
@@ -475,25 +515,42 @@ def classify_surface_contact(
         edge_indices: Edges of the surface as ``(opposite_0, opposite_1, vertex_0, vertex_1)``.
         adjacency: Vertex, edge, and triangle adjacency of the surface.
         face_side: Side of each triangle; zero for a two-sided triangle.
+        geometric_only: Test the departing directions independently of which side is solid.
 
     Returns:
-        The :data:`CONTACT_CONE_INSIDE`, :data:`CONTACT_CONE_OUTSIDE`, :data:`CONTACT_CONE_CONCAVE`, or
-        :data:`CONTACT_CONE_PENETRATING` verdict, and for a concave or penetrated feature the face
-        normal along which the other primitive should move away from the surface.
+        The :data:`CONTACT_CONE_INSIDE`, :data:`CONTACT_CONE_OUTSIDE`, or :data:`CONTACT_CONE_CONCAVE`
+        verdict and the incident face normal for a concave feature.
     """
     kind, index = _locate_feature(particles, weights, tri_indices, edge_indices, adjacency)
     if kind == 0:
         return CONTACT_CONE_INSIDE, wp.vec3(0.0)
-    behind, exit_normal = _feature_exit(
-        kind, index, direction, position, tri_indices, edge_indices, adjacency, face_side
-    )
-    if behind:
-        return CONTACT_CONE_PENETRATING, exit_normal
     if kind == _FEATURE_VERTEX:
-        return _classify_vertex(index, direction, position, tri_indices, edge_indices, adjacency, face_side)
+        return _classify_vertex(
+            index, direction, position, tri_indices, edge_indices, adjacency, face_side, geometric_only
+        )
     if kind == _FEATURE_EDGE:
-        return _classify_edge(index, direction, position, tri_indices, edge_indices, adjacency, face_side)
-    return _classify_face(index, direction, position, tri_indices, face_side)
+        return _classify_edge(
+            index, direction, position, tri_indices, edge_indices, adjacency, face_side, geometric_only
+        )
+    return _classify_face(index, direction, position, tri_indices, face_side, geometric_only)
+
+
+@wp.func
+def surface_contact_side(
+    particles: wp.vec3i,
+    weights: wp.vec3,
+    direction: wp.vec3,
+    position: wp.array[wp.vec3],
+    tri_indices: wp.array2d[wp.int32],
+    edge_indices: wp.array2d[wp.int32],
+    adjacency: MeshAdjacencyData,
+    face_side: wp.array[wp.float32],
+) -> int:
+    """Return -1 for behind, 1 for outside, and 0 for a two-sided or unknown feature."""
+    kind, index = _locate_feature(particles, weights, tri_indices, edge_indices, adjacency)
+    if kind == 0:
+        return 0
+    return _feature_side(kind, index, direction, position, tri_indices, edge_indices, adjacency, face_side)
 
 
 @wp.func
@@ -509,10 +566,9 @@ def surface_point_is_behind(
     face_side: wp.array[wp.float32],
 ) -> bool:
     """Whether another point lies behind the one-sided feature of a surface point."""
-    kind, index = _locate_feature(particles, weights, tri_indices, edge_indices, adjacency)
-    if kind == 0:
-        return False
-    behind, _exit_normal = _feature_exit(
-        kind, index, other - point, position, tri_indices, edge_indices, adjacency, face_side
+    return (
+        surface_contact_side(
+            particles, weights, other - point, position, tri_indices, edge_indices, adjacency, face_side
+        )
+        < 0
     )
-    return behind

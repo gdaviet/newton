@@ -15,6 +15,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.kamino._src.solvers.lox.deformable.contact_filter import _CONE_TOLERANCE
 from newton._src.solvers.kamino._src.solvers.lox.projection_kernels import PARTICLE_COEFFICIENT_TOLERANCE
 from newton._src.solvers.kamino._src.solvers.lox.types import ParticleContactStatus
 from newton.solvers import SolverKamino
@@ -391,6 +392,88 @@ class TestSolverKaminoLOXSelfContact(unittest.TestCase):
 
                 rows = _lox(solver).deformables.contact_rows
                 self.assertEqual(int(rows.status.numpy()[0]), expected_status)
+
+    def test_soft_solid_self_contact_uses_raw_cones_and_plane_sign(self):
+        """Check the containing soft solid's raw cone and sign the response after acceptance."""
+        builder = newton.ModelBuilder()
+        builder.add_soft_grid(
+            pos=wp.vec3(0.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=1,
+            dim_y=1,
+            dim_z=1,
+            cell_x=0.1,
+            cell_y=0.1,
+            cell_z=0.1,
+            density=1.0,
+            k_mu=100.0,
+            k_lambda=80.0,
+            k_damp=0.0,
+        )
+        vertex = builder.particle_count
+        builder.add_cloth_mesh(
+            pos=wp.vec3(0.05, 0.05, 0.096),
+            rot=wp.quat_identity(),
+            scale=1.0,
+            vel=wp.vec3(0.0),
+            vertices=[wp.vec3(0.0), wp.vec3(0.02, 0.0, 0.0), wp.vec3(0.0, 0.02, 0.0)],
+            indices=[0, 1, 2],
+            density=1.0,
+        )
+        model = builder.finalize(device=self.default_device)
+        rest = model.particle_q.numpy()
+        triangles = model.tri_indices.numpy()
+        triangle, other_triangle = np.flatnonzero(np.all(np.isclose(rest[triangles, 2], 0.1), axis=1))
+        shared_edge = np.intersect1d(triangles[triangle], triangles[other_triangle])
+        midpoint = rest[shared_edge].mean(axis=0)
+        tangent = rest[shared_edge[1]] - rest[shared_edge[0]]
+        tangent /= np.linalg.norm(tangent)
+        opposite = np.setdiff1d(triangles[other_triangle], shared_edge)[0]
+        across = rest[opposite] - midpoint
+        across -= np.dot(across, tangent) * tangent
+        depth = 0.004
+        offset = depth * np.tan(0.5 * _CONE_TOLERANCE) * across / np.linalg.norm(across)
+        centroid = rest[triangles[triangle]].mean(axis=0)
+        solver = SolverKamino(
+            model,
+            config=_make_lox_config(
+                deformable_enable_self_contact=True,
+                deformable_normal_cone_filtering_min_distance=1.0e-4,
+                deformable_self_contact_margin=0.01,
+            ),
+        )
+
+        # A nearby contact bypasses the cones. The diagonal candidate exercises the angular
+        # tolerance and keeps an oblique axis. The buried cloth legs rise toward the solid
+        # witness, so the cloth cone would reject before applying the containment rule.
+        depth_offset = np.array([0.0, 0.0, depth])
+        close = centroid - (0.0, 0.0, 5.0e-5)
+        oblique = midpoint + offset - depth_offset
+        for tip, drop, closest, sign in (
+            (close, 0.02, centroid, -1.0),
+            (oblique, 0.0, midpoint, -1.0),
+            (centroid - depth_offset, -0.02, centroid, -1.0),
+            (centroid + depth_offset, 0.02, None, 0.0),
+        ):
+            with self.subTest(tip=tip, drop=drop):
+                state = model.state()
+                positions = rest.copy()
+                positions[vertex:] = tip + np.array([(0.0, 0.0, 0.0), (0.02, 0.0, -drop), (0.0, 0.02, -drop)])
+                state.particle_q.assign(positions)
+                step = _begin_deformable_time_step(solver, state, 0.01)
+                _set_self_contact_candidates(solver, vertex_triangle=(vertex, triangle))
+                _load_deformable_contacts(solver, state, step)
+
+                rows = _lox(solver).deformables.contact_rows
+                status = int(rows.status.numpy()[0])
+                if closest is None:
+                    self.assertEqual(status, ParticleContactStatus.UNUSED)
+                else:
+                    self.assertEqual(status, ParticleContactStatus.ACTIVE)
+                    axis = sign * (positions[vertex] - closest)
+                    # The 50 µm separation amplifies float32 error in the triangle closest point.
+                    np.testing.assert_allclose(rows.frame.numpy()[0, :, 2], axis / np.linalg.norm(axis), atol=2.0e-4)
 
     def test_penetration_free_contact_uses_cone_pruned_candidate(self):
         """Limit motion with a detected candidate that the normal-cone filter rejects as a contact row."""
