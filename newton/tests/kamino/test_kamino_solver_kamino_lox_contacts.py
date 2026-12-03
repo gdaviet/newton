@@ -220,6 +220,16 @@ class TestSolverKaminoLOXContacts(NewtonTestCase):
                 state = self._step(model, solver)
                 self.assertAlmostEqual(float(state.body_qd.numpy()[0, 2]), expected, delta=2.0e-4)
 
+    def test_inelastic_speculative_contact_closes_gap(self):
+        """Let a zero-restitution speculative contact close its gap within the step for either restitution mode."""
+        for implicit in (False, True):
+            with self.subTest(implicit=implicit):
+                model = self._sphere(gap=0.01, gravity=0.0, velocity=(0.0, 0.0, -2.0, 0.0, 0.0, 0.0), restitution=0.0)
+                solver = self._solver(model, contact_implicit_restitution=implicit)
+                state = self._step(model, solver)
+                # The trial closes the gap, so the sphere lands at -gap / dt instead of stopping short.
+                self.assertAlmostEqual(float(state.body_qd.numpy()[0, 2]), -1.0, delta=2.0e-4)
+
     def test_proximal_restitution_keeps_speculative_boundary(self):
         """Select restitution from the mechanical trial even with a nonzero warm-start impulse."""
         for friction_mode in (newton.ShapeFrictionMode.SLIDING, SLIDING_TORSIONAL_ROLLING):

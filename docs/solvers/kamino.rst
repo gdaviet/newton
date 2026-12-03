@@ -434,7 +434,8 @@ is disabled by default.
   step bounces. Restitution applies either way: with
   ``contact_implicit_restitution=False``, the bounce target is fixed at the
   beginning of the step, and a speculative contact that closes during the step
-  does not bounce.
+  does not bounce. Contacts with zero restitution keep the fixed target either
+  way, so they close their speculative gap within the step.
 * Spatial friction applies the shape ``mu_torsional`` and ``mu_rolling``
   coefficients, both in metres, on contacts whose
   :attr:`~newton.ModelBuilder.ShapeConfig.friction_mode` enables torsional or
