@@ -16,9 +16,6 @@ values on these supports, since the system topology is fixed. A row whose local 
 is poorly conditioned is regularized, or falls back to its scaled diagonal, without blocking
 the refit of the other rows.
 
-Warp provides :class:`warp.optim.linear.FSAI` from version 1.19; with older versions, this module
-uses the vendored copy in :mod:`._warp_fsai`.
-
 See Kolotilina and Yeremin, "Factorized sparse approximate inverse preconditionings I. Theory",
 SIAM Journal on Matrix Analysis and Applications 14(1), 1993, and the adaptive FSAI of hypre,
 https://hypre.readthedocs.io/en/latest/solvers-fsai.html, for the pattern growth.
@@ -28,12 +25,7 @@ from __future__ import annotations
 
 import warp as wp
 import warp.sparse as wps
-from warp.optim.linear import LinearOperator
-
-try:
-    from warp.optim.linear import FSAI
-except ImportError:  # Warp < 1.19
-    from ._warp_fsai import FSAI
+from warp.optim.linear import FSAI, LinearOperator
 
 ###
 # Module interface

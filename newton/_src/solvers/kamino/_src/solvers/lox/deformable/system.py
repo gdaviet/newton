@@ -20,11 +20,8 @@ import warp.sparse as wps
 
 # Private Warp APIs: the scalar views of vector arrays for the masked block product, and the
 # conjugate-residual internals reused by the recycled solve.
-from warp._src import sparse as _wps_internal
-from warp._src.optim import linear as _wpl_internal
 from warp.optim import linear as wpl
 
-from .......core.types import override
 from .......geometry import ParticleFlags
 from .consensus_kernels import (
     _assemble_consensus_patch_rows,
@@ -35,6 +32,7 @@ from .consensus_kernels import (
     _sum_chunk_mass,
     _sum_component_mass,
 )
+from .cr import DeformableCR
 from .cudss import DeformableCuDSS
 from .direct import DeformableBlockLLT
 from .fsai import DeformableFSAI
@@ -68,7 +66,6 @@ from .two_level import DeformableMultilevel, DeformableTwoLevel
 from .types import (
     PATCH_PARTICLE_COUNT,
     DeformableElementIncidence,
-    DeformableRecyclingData,
     DeformableSystemData,
     DeformableTopology,
 )
@@ -304,218 +301,6 @@ def validate_deformable_model(model: Model) -> None:
 ###
 # Interfaces
 ###
-
-
-class _RecyclingCR(wpl.CR):
-    """Fixed-count CR augmented by recent candidate-solve corrections.
-
-    Args:
-        recycling: Correction subspace of the recycled solve.
-        packed_component: Structural component of each packed particle.
-        packed_world: Solve world of each packed particle.
-        packed_iterative: Whether each packed particle belongs to a CR component.
-        world_active: Whether each world is still iterating.
-    """
-
-    def __init__(
-        self,
-        *args,
-        recycling: DeformableRecyclingData,
-        packed_component: wp.array[wp.int32],
-        packed_world: wp.array[wp.int32],
-        packed_iterative: wp.array[wp.int32],
-        world_active: wp.array[wp.bool],
-        **kwargs,
-    ):
-        self._recycling = recycling
-        self._packed_component = packed_component
-        self._packed_world = packed_world
-        self._packed_iterative = packed_iterative
-        self._world_active = world_active
-        super().__init__(*args, **kwargs)
-
-    ###
-    # Implementation
-    ###
-
-    @override
-    def _run(self, A, b, x, M):
-        # This is Warp's fixed-count preconditioned recurrence with one
-        # correction-space projection after the true initial residual is built.
-        assert M is not None
-        recycling = self._recycling
-        batch_offsets = A.batch_offsets
-        tiled_dot = self._tiled_dot
-        r, z = self._r_and_z_buf[0], self._r_and_z_buf[1]
-        r_copy, az = self._r_and_Az[0], self._r_and_Az[1]
-        y, ap = self._y_and_Ap_buf[0], self._y_and_Ap_buf[1]
-        p = self._p
-        r_norm_sq = tiled_dot.col(0)
-        z_az_new = tiled_dot.col(1)
-        z_az_old, atol_sq = self._residuals[0], self._residuals[1]
-
-        # Warp 1.20 also records the squared right-hand-side norm of each system.
-        rhs_norm_sq = getattr(self, "rhs_norm_sq", None)
-        if rhs_norm_sq is None:
-            _wpl_internal._initialize_absolute_tolerance(b, self._tol, self._atol, tiled_dot, atol_sq)
-        else:
-            _wpl_internal._initialize_absolute_tolerance(b, self._tol, self._atol, tiled_dot, atol_sq, rhs_norm_sq)
-        A.matvec(x, b, r, alpha=-1.0, beta=1.0)
-        recycling.reductions.zero_()
-        wp.launch(
-            _reduce_recycled_cr_basis,
-            dim=x.shape[0],
-            inputs=[
-                x,
-                r,
-                b,
-                recycling.previous_velocity,
-                recycling.previous_matrix_velocity,
-                recycling.basis,
-                recycling.basis_valid,
-                recycling.projection,
-                recycling.replacement_cursor,
-                self._packed_component,
-                self._packed_world,
-                self._packed_iterative,
-                self._world_active,
-                recycling.started,
-            ],
-            outputs=[recycling.reductions],
-            device=self._device,
-        )
-        wp.launch(
-            _compute_recycled_cr_coefficients,
-            dim=batch_offsets.shape[0] - 1,
-            inputs=[
-                recycling.reductions,
-                recycling.basis_valid,
-                recycling.replacement_cursor,
-            ],
-            outputs=[recycling.basis_denominator, recycling.orthogonalization, recycling.projection],
-            device=self._device,
-        )
-        recycling.projection_reductions.zero_()
-        wp.launch(
-            _apply_recycled_cr_basis,
-            dim=x.shape[0],
-            inputs=[
-                b,
-                recycling.basis_denominator,
-                recycling.basis_valid,
-                recycling.replacement_cursor,
-                recycling.orthogonalization,
-                recycling.projection,
-                self._packed_component,
-                self._packed_world,
-                self._packed_iterative,
-                self._world_active,
-                recycling.started,
-            ],
-            outputs=[
-                recycling.basis,
-                recycling.matrix_basis,
-                x,
-                r,
-                recycling.previous_velocity,
-                recycling.previous_matrix_velocity,
-                recycling.projection_reductions,
-            ],
-            device=self._device,
-        )
-        wp.launch(
-            _validate_and_restart_recycled_cr_projection,
-            dim=batch_offsets.shape[0] - 1,
-            inputs=[
-                recycling.projection_reductions,
-                recycling.started,
-            ],
-            outputs=[
-                recycling.basis_denominator,
-                recycling.orthogonalization,
-                recycling.projection,
-                recycling.projection_accepted,
-            ],
-            device=self._device,
-        )
-        wp.launch(
-            _rollback_unsafe_recycled_cr_projection,
-            dim=x.shape[0],
-            inputs=[
-                b,
-                recycling.previous_velocity,
-                recycling.previous_matrix_velocity,
-                self._packed_component,
-                self._packed_world,
-                self._packed_iterative,
-                self._world_active,
-                recycling.started,
-                recycling.projection_accepted,
-            ],
-            outputs=[x, r],
-            device=self._device,
-        )
-        self._y_and_Ap_buf.zero_()
-
-        def update_residual_direction_products():
-            A.matvec(z, az, az, alpha=1.0, beta=0.0)
-            r_copy.assign(r)
-            tiled_dot.compute(self._r_and_z_buf, self._r_and_Az)
-
-        z.zero_()
-        M.matvec(r, z, z, alpha=1.0, beta=0.0)
-        update_residual_direction_products()
-        p.assign(z)
-        ap.assign(az)
-
-        for iteration in range(self._maxiter):
-            z_az_old.assign(z_az_new)
-            M.matvec(ap, y, y, alpha=1.0, beta=0.0)
-            tiled_dot.compute(ap, y, col_offset=1)
-            y_ap = tiled_dot.col(1)
-            wp.launch(
-                kernel=_wpl_internal._cr_kernel_1,
-                dim=x.shape[0],
-                device=self._device,
-                inputs=[
-                    atol_sq,
-                    r_norm_sq,
-                    z_az_old,
-                    y_ap,
-                    x,
-                    r,
-                    z,
-                    p,
-                    ap,
-                    y,
-                    batch_offsets,
-                    self._dofs_per_entry,
-                ],
-            )
-            if iteration + 1 < self._maxiter:
-                update_residual_direction_products()
-                wp.launch(
-                    kernel=_wpl_internal._cr_kernel_2,
-                    dim=z.shape[0],
-                    device=self._device,
-                    inputs=[
-                        atol_sq,
-                        r_norm_sq,
-                        z_az_old,
-                        z_az_new,
-                        z,
-                        p,
-                        az,
-                        ap,
-                        batch_offsets,
-                        self._dofs_per_entry,
-                    ],
-                )
-
-        # Refresh the final residual norm and skip the unused next A*z product.
-        r_copy.assign(r)
-        tiled_dot.compute(self._r_and_z_buf, self._r_and_Az)
-        return self._cur_iter_and_condition[0:1], r_norm_sq, atol_sq
 
 
 class DeformableSystem:
@@ -955,38 +740,17 @@ class DeformableSystem:
         )
         if not self.has_iterative_components:
             self.cr_state = None
-        elif data.recycling is not None:
-            self.cr_state = _RecyclingCR(
-                self.system_operator,
-                data.candidate_rhs,
-                data.smooth_velocity,
-                tol=0.0,
-                atol=0.0,
-                maxiter=cr_iterations,
-                M=self.preconditioner.linear_operator,
-                check_every=0,
-                use_cuda_graph=False,
-                recycling=data.recycling,
-                packed_component=topology.packed_component,
-                packed_world=topology.packed_solve_world,
-                packed_iterative=data.packed_iterative,
-                world_active=data.world_active,
-            )
         else:
-            self.cr_state = wpl.CR(
+            self.cr_state = DeformableCR(
                 self.system_operator,
                 data.candidate_rhs,
                 data.smooth_velocity,
-                tol=0.0,
-                atol=0.0,
-                maxiter=cr_iterations,
-                M=self.preconditioner.linear_operator,
-                check_every=0,
-                use_cuda_graph=False,
+                cr_iterations,
+                component_dof_offsets_np,
+                topology.packed_component,
+                initial_projection=self._project_recycled_cr_start if data.recycling is not None else None,
             )
-        # Warp's stateful CR API keeps its final recursive residual private;
-        # retaining this allocated view saves a redundant A*x.
-        self.cr_residual = None if self.cr_state is None else self.cr_state._r_and_z_buf[0]
+        self.cr_residual = None if self.cr_state is None else self.cr_state.residual
 
     ###
     # Properties
@@ -1194,7 +958,7 @@ class DeformableSystem:
             # Remove the smooth global error of the warm start, which the local preconditioner resolves slowly.
             self._system_matvec(data.smooth_velocity, data.candidate_rhs, self._coarse_residual, -1.0, 1.0)
             self.coarse_corrector.add_global_coarse_correction(self._coarse_residual, data.smooth_velocity)
-        self.cr_state(M=self.preconditioner.linear_operator)
+        self.cr_state.solve(self.preconditioner.linear_operator)
         assert self.cr_residual is not None
 
         residual_inputs = [
@@ -1536,6 +1300,105 @@ class DeformableSystem:
         if self.coarse_corrector is not None and self.coarse_corrector is not self.preconditioner:
             self.coarse_corrector.factorize_global_coarse()
 
+    def _project_recycled_cr_start(self, x: wp.array[wp.vec3], r: wp.array[wp.vec3]) -> None:
+        """Project the initial CR residual on the recycled correction subspace of each component."""
+        data = self._data
+        topology = self._topology
+        data.recycling.reductions.zero_()
+        wp.launch(
+            _reduce_recycled_cr_basis,
+            dim=x.shape[0],
+            inputs=[
+                x,
+                r,
+                data.candidate_rhs,
+                data.recycling.previous_velocity,
+                data.recycling.previous_matrix_velocity,
+                data.recycling.basis,
+                data.recycling.basis_valid,
+                data.recycling.projection,
+                data.recycling.replacement_cursor,
+                topology.packed_component,
+                topology.packed_solve_world,
+                data.packed_iterative,
+                data.world_active,
+                data.recycling.started,
+            ],
+            outputs=[data.recycling.reductions],
+            device=self.device,
+        )
+        wp.launch(
+            _compute_recycled_cr_coefficients,
+            dim=topology.component_count,
+            inputs=[
+                data.recycling.reductions,
+                data.recycling.basis_valid,
+                data.recycling.replacement_cursor,
+            ],
+            outputs=[data.recycling.basis_denominator, data.recycling.orthogonalization, data.recycling.projection],
+            device=self.device,
+        )
+        data.recycling.projection_reductions.zero_()
+        wp.launch(
+            _apply_recycled_cr_basis,
+            dim=x.shape[0],
+            inputs=[
+                data.candidate_rhs,
+                data.recycling.basis_denominator,
+                data.recycling.basis_valid,
+                data.recycling.replacement_cursor,
+                data.recycling.orthogonalization,
+                data.recycling.projection,
+                topology.packed_component,
+                topology.packed_solve_world,
+                data.packed_iterative,
+                data.world_active,
+                data.recycling.started,
+            ],
+            outputs=[
+                data.recycling.basis,
+                data.recycling.matrix_basis,
+                x,
+                r,
+                data.recycling.previous_velocity,
+                data.recycling.previous_matrix_velocity,
+                data.recycling.projection_reductions,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            _validate_and_restart_recycled_cr_projection,
+            dim=topology.component_count,
+            inputs=[
+                data.recycling.projection_reductions,
+                data.recycling.started,
+            ],
+            outputs=[
+                data.recycling.basis_denominator,
+                data.recycling.orthogonalization,
+                data.recycling.projection,
+                data.recycling.projection_accepted,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            _rollback_unsafe_recycled_cr_projection,
+            dim=x.shape[0],
+            inputs=[
+                data.candidate_rhs,
+                data.recycling.previous_velocity,
+                data.recycling.previous_matrix_velocity,
+                topology.packed_component,
+                topology.packed_solve_world,
+                data.packed_iterative,
+                data.world_active,
+                data.recycling.started,
+                data.recycling.projection_accepted,
+            ],
+            outputs=[x, r],
+            device=self.device,
+        )
+
     def _system_matvec(
         self,
         x: wp.array[wp.vec3],
@@ -1549,15 +1412,15 @@ class DeformableSystem:
         matrix = data.system_matrix
         x_scalar = self._system_matvec_scalar_views.get(x.ptr)
         if x_scalar is None:
-            x_scalar = _wps_internal._vec_array_view(x, wp.float32, matrix.ncol * 3)
+            x_scalar = x.view(wp.float32).flatten()
             self._system_matvec_scalar_views[x.ptr] = x_scalar
         y_scalar = self._system_matvec_scalar_views.get(y.ptr)
         if y_scalar is None:
-            y_scalar = _wps_internal._vec_array_view(y, wp.float32, matrix.nrow * 3)
+            y_scalar = y.view(wp.float32).flatten()
             self._system_matvec_scalar_views[y.ptr] = y_scalar
         z_scalar = self._system_matvec_scalar_views.get(z.ptr)
         if z_scalar is None:
-            z_scalar = _wps_internal._vec_array_view(z, wp.float32, matrix.nrow * 3)
+            z_scalar = z.view(wp.float32).flatten()
             self._system_matvec_scalar_views[z.ptr] = z_scalar
         wp.launch(
             kernel=_apply_system_matrix,
