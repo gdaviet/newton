@@ -354,7 +354,12 @@ class _RecyclingCR(wpl.CR):
         z_az_new = tiled_dot.col(1)
         z_az_old, atol_sq = self._residuals[0], self._residuals[1]
 
-        _wpl_internal._initialize_absolute_tolerance(b, self._tol, self._atol, tiled_dot, atol_sq)
+        # Warp 1.20 also records the squared right-hand-side norm of each system.
+        rhs_norm_sq = getattr(self, "rhs_norm_sq", None)
+        if rhs_norm_sq is None:
+            _wpl_internal._initialize_absolute_tolerance(b, self._tol, self._atol, tiled_dot, atol_sq)
+        else:
+            _wpl_internal._initialize_absolute_tolerance(b, self._tol, self._atol, tiled_dot, atol_sq, rhs_norm_sq)
         A.matvec(x, b, r, alpha=-1.0, beta=1.0)
         recycling.reductions.zero_()
         wp.launch(
