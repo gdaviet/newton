@@ -559,15 +559,19 @@ def _load_contacts(
         if use_restitution:
             # Neutral inputs give a zero in-kernel restitution target
             restitution[destination] = wp.vec4f(0.0, 0.0, 0.0, dt)
-    elif use_restitution:
-        # The in-kernel restitution replaces the static restitution target; the
-        # bias then only recovers penetration.
+    elif use_restitution and material[1] > 0.0:
+        # The in-kernel restitution replaces the static restitution target of bouncing
+        # contacts; the bias then only recovers penetration.
         normal_bias = compute_contact_penetration_bias(gap, dt, stabilization_fraction)
         restitution[destination] = wp.vec4f(gap, velocity_previous[2], material[1], dt)
     else:
+        # Inelastic contacts keep the static target, which lets a speculative
+        # contact close its gap within the step.
         normal_bias = -compute_contact_velocity_target(
             gap, velocity_previous[2], material[1], dt, stabilization_fraction, dead_zone
         )
+        if use_restitution:
+            restitution[destination] = wp.vec4f(0.0, 0.0, 0.0, dt)
     if normal_compliance:
         normal_compliance[destination] = compute_contact_normal_compliance(stiffness, damping, dt)
 

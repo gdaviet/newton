@@ -1775,7 +1775,9 @@ class LOXSolverConfig:
     closing the speculative gap and bouncing from its current reaction-free normal velocity, with
     the beginning-of-step gap and impact velocity, so a speculative contact that closes within the
     step bounces. Disabled, the bounce target of each contact is fixed at the beginning of the step
-    from its gap and impact velocity, and only contacts already closed then bounce.
+    from its gap and impact velocity, and only contacts already closed then bounce. Contacts with
+    zero restitution keep the fixed target either way, so they close their speculative gap within
+    the step.
     """
 
     contact_spatial_friction: bool = False
