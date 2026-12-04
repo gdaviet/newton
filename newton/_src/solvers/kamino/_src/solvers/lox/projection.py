@@ -308,6 +308,9 @@ class ProjectionSchedule:
             projected_twist: Projected body twists, updated in place.
             projected_velocity: Projected particle velocities, updated in place, with deformable bodies.
         """
+        if not self._has_rows():
+            # Without rows the projection is the identity on the candidate velocities
+            return
         self._begin_outer_iteration(world_active, recycle=recycle)
         if self._by_world:
             self._project_by_world(iterations, recycle, world_active, self._weights, projected_twist, world_failed)
@@ -375,6 +378,14 @@ class ProjectionSchedule:
     ###
     # Internals
     ###
+
+    def _has_rows(self) -> bool:
+        """Return whether any box, contact, or particle contact row can be active."""
+        p = self.problem_data
+        capacity = p.box_rows.capacity + p.contact_rows.capacity
+        if self._particles:
+            capacity += p.particle_contact_rows.capacity
+        return capacity > 0
 
     def _begin_outer_iteration(self, world_active: wp.array[wp.bool], recycle: bool) -> None:
         """Restart the Anderson samples of a new splitting iteration."""

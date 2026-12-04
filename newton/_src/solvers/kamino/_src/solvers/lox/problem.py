@@ -1502,6 +1502,10 @@ class LOXProblem:
                     contact_capacities = np.asarray(self.contacts.world_max_contacts_host, dtype=np.int32)
             except RuntimeError:
                 self.contacts = None
+            # A rigid contact touches at least one body, so worlds without bodies keep no contact rows
+            world_body_counts = self.model.info.num_bodies.numpy()
+            if len(world_body_counts) == len(contact_capacities):
+                contact_capacities = np.where(world_body_counts > 0, contact_capacities, 0).astype(np.int32)
         if len(limit_capacities) != self.num_worlds or len(contact_capacities) != self.num_worlds:
             raise ValueError("Unilateral container world capacities must match the model world count.")
 
