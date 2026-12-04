@@ -1604,7 +1604,7 @@ def _apply_twist_delta(
 
 
 @cache
-def make_sweep_kernel(spatial: bool, particles: bool = False, attachments: bool = False):
+def make_sweep_kernel(spatial: bool, particles: bool = False, attachments: bool = False, rigid: bool = True):
     """Build the sweep kernel, projecting contacts as spatial contacts with angular friction,
     projecting the particle contact rows of the deformable bodies, and solving their bilateral
     attachment rows."""
@@ -1684,97 +1684,98 @@ def make_sweep_kernel(spatial: bool, particles: bool = False, attachments: bool 
         """Project every row of one color, or every row when no order is given (Jacobi)."""
         tid = wp.tid()
 
-        begin = wp.int32(0)
-        end = box_world.shape[0]
-        if box_order:
-            begin = box_color_offset[color]
-            end = begin + box_color_count[color]
-        for ordered in range(begin + tid, end, worker_count):
-            row = ordered
+        if wp.static(rigid):
+            begin = wp.int32(0)
+            end = box_world.shape[0]
             if box_order:
-                row = box_order[ordered]
-            wid = box_world[row]
-            if box_local[row] >= world_box_count[wid]:
-                continue
-            if not world_active[wid] or world_failed[wid]:
-                continue
-            _project_box_row(
-                row,
-                color,
-                box_body_a,
-                box_body_b,
-                box_jacobian_a,
-                box_jacobian_b,
-                box_bias,
-                box_lower,
-                box_upper,
-                box_delassus,
-                box_reaction,
-                weights,
-                occupancy,
-                projected_twist,
-                twist_delta,
-            )
+                begin = box_color_offset[color]
+                end = begin + box_color_count[color]
+            for ordered in range(begin + tid, end, worker_count):
+                row = ordered
+                if box_order:
+                    row = box_order[ordered]
+                wid = box_world[row]
+                if box_local[row] >= world_box_count[wid]:
+                    continue
+                if not world_active[wid] or world_failed[wid]:
+                    continue
+                _project_box_row(
+                    row,
+                    color,
+                    box_body_a,
+                    box_body_b,
+                    box_jacobian_a,
+                    box_jacobian_b,
+                    box_bias,
+                    box_lower,
+                    box_upper,
+                    box_delassus,
+                    box_reaction,
+                    weights,
+                    occupancy,
+                    projected_twist,
+                    twist_delta,
+                )
 
-        begin = wp.int32(0)
-        end = contact_world.shape[0]
-        if contact_order:
-            begin = contact_color_offset[color]
-            end = begin + contact_color_count[color]
-        for ordered in range(begin + tid, end, worker_count):
-            cid = ordered
+            begin = wp.int32(0)
+            end = contact_world.shape[0]
             if contact_order:
-                cid = contact_order[ordered]
-            wid = contact_world[cid]
-            if contact_local[cid] >= world_contact_count[wid]:
-                continue
-            if not world_active[wid] or world_failed[wid]:
-                continue
-            if wp.static(spatial):
-                _project_spatial_contact_row(
-                    cid,
-                    wid,
-                    color,
-                    contact_body_a,
-                    contact_body_b,
-                    contact_jacobian_a,
-                    contact_jacobian_b,
-                    contact_reaction,
-                    contact_frame,
-                    contact_friction,
-                    angular_friction,
-                    contact_bias,
-                    contact_compliance,
-                    contact_restitution,
-                    spatial_delassus,
-                    spatial_eigenvectors,
-                    spatial_eigenvalues,
-                    angular_reaction,
-                    weights,
-                    occupancy,
-                    projected_twist,
-                    twist_delta,
-                    world_failed,
-                )
-            else:
-                _project_contact_row(
-                    cid,
-                    color,
-                    contact_body_a,
-                    contact_body_b,
-                    contact_jacobian_a,
-                    contact_jacobian_b,
-                    contact_bias,
-                    contact_friction,
-                    contact_delassus,
-                    contact_compliance,
-                    contact_restitution,
-                    contact_reaction,
-                    weights,
-                    occupancy,
-                    projected_twist,
-                    twist_delta,
-                )
+                begin = contact_color_offset[color]
+                end = begin + contact_color_count[color]
+            for ordered in range(begin + tid, end, worker_count):
+                cid = ordered
+                if contact_order:
+                    cid = contact_order[ordered]
+                wid = contact_world[cid]
+                if contact_local[cid] >= world_contact_count[wid]:
+                    continue
+                if not world_active[wid] or world_failed[wid]:
+                    continue
+                if wp.static(spatial):
+                    _project_spatial_contact_row(
+                        cid,
+                        wid,
+                        color,
+                        contact_body_a,
+                        contact_body_b,
+                        contact_jacobian_a,
+                        contact_jacobian_b,
+                        contact_reaction,
+                        contact_frame,
+                        contact_friction,
+                        angular_friction,
+                        contact_bias,
+                        contact_compliance,
+                        contact_restitution,
+                        spatial_delassus,
+                        spatial_eigenvectors,
+                        spatial_eigenvalues,
+                        angular_reaction,
+                        weights,
+                        occupancy,
+                        projected_twist,
+                        twist_delta,
+                        world_failed,
+                    )
+                else:
+                    _project_contact_row(
+                        cid,
+                        color,
+                        contact_body_a,
+                        contact_body_b,
+                        contact_jacobian_a,
+                        contact_jacobian_b,
+                        contact_bias,
+                        contact_friction,
+                        contact_delassus,
+                        contact_compliance,
+                        contact_restitution,
+                        contact_reaction,
+                        weights,
+                        occupancy,
+                        projected_twist,
+                        twist_delta,
+                    )
 
         if wp.static(particles):
             begin = wp.int32(0)

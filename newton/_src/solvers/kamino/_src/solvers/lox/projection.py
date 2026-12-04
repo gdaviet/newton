@@ -724,7 +724,12 @@ class ProjectionSchedule:
             particle_delassus = self._data.particle_smoothing_delassus if smoothing else self._data.particle_delassus
             particle_occupancy = self._data.coloring.particle_occupancy if colored else p.particle_incidence
         wp.launch(
-            make_sweep_kernel(spatial is not None, particles, particles and rows.attachment_capacity > 0),
+            make_sweep_kernel(
+                spatial is not None,
+                particles,
+                particles and rows.attachment_capacity > 0,
+                p.box_rows.capacity + p.contact_rows.capacity > 0,
+            ),
             dim=self._worker_count,
             inputs=[
                 self._worker_count,
