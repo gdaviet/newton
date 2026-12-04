@@ -1297,7 +1297,11 @@ class SolverKamino(SolverBase, CouplingInterface):
         """
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
-        if observables is not None and observables.is_requested(SolverBase.ObservableKind.CONTACT_F):
+        if (
+            self.model.body_count > 0
+            and observables is not None
+            and observables.is_requested(SolverBase.ObservableKind.CONTACT_F)
+        ):
             wp.copy(self._contact_observable_state.body_q, state_in.body_q)
         # Interface the input state containers to Kamino's equivalents
         # NOTE: These should produce zero-copy views/references

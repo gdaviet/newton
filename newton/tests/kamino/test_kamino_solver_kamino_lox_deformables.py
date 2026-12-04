@@ -1108,17 +1108,21 @@ class TestSolverKaminoLOXDeformables(unittest.TestCase):
         np.testing.assert_allclose(mean_velocity[1] / mean_velocity[0], time_step[1] / time_step[0], rtol=1.0e-4)
 
     def test_step_pure_cloth_with_collision_pipeline_contacts(self):
-        """Consume collision-pipeline soft contacts without rigid-body state."""
+        """Consume soft contacts and export contact observables without rigid-body state."""
         model, _, _ = _build_contact_model(device=self.default_device)
         state_in = model.state()
         state_out = model.state()
         pipeline = newton.CollisionPipeline(model)
         contacts = pipeline.contacts()
         solver = SolverKamino(model, config=_make_lox_config())
+        observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
 
+        self.assertIsNone(state_in.body_q)
         pipeline.collide(state_in, contacts)
-        solver.step(state_in, state_out, None, contacts, 0.01)
+        solver.step(state_in, state_out, None, contacts, 0.01, observables=observables)
 
+        self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
+        np.testing.assert_array_equal(observables.contact_f.numpy(), 0.0)
         self.assertTrue(np.all(np.isfinite(state_out.particle_q.numpy())))
         self.assertTrue(np.all(np.isfinite(state_out.particle_qd.numpy())))
 
