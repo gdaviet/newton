@@ -67,14 +67,16 @@ def _sum_component_tiles(
     tile_offsets: wp.array[wp.int32],
     tile_sums: wp.array[wp.vec2f],
     # Outputs:
-    sums: wp.array[wp.vec2f],
+    first: wp.array[wp.float32],
+    second: wp.array[wp.float32],
 ):
-    """Add the tile sums of each component in tile order."""
+    """Add the tile sums of each component in tile order and write its two inner products."""
     component = wp.tid()
     total = wp.vec2f(0.0)
     for tile in range(tile_offsets[component], tile_offsets[component + 1]):
         total += tile_sums[tile]
-    sums[component] = total
+    first[component] = total[0]
+    second[component] = total[1]
 
 
 @wp.kernel
@@ -124,20 +126,6 @@ def _update_direction(
     ap[i] = az[i] + beta * ap[i]
 
 
-@wp.kernel
-def _split_sums(
-    # Inputs:
-    sums: wp.array[wp.vec2f],
-    # Outputs:
-    first: wp.array[wp.float32],
-    second: wp.array[wp.float32],
-):
-    """Copy the two inner products of each component to separate arrays."""
-    component = wp.tid()
-    first[component] = sums[component][0]
-    second[component] = sums[component][1]
-
-
 def _create_tile_dot_kernel(tile_size: int):
     """Create the kernel that sums two inner products over each tile of each component."""
 
@@ -151,8 +139,11 @@ def _create_tile_dot_kernel(tile_size: int):
         b0: wp.array[wp.vec3],
         a1: wp.array[wp.vec3],
         b1: wp.array[wp.vec3],
+        single_tile: wp.bool,
         # Outputs:
         tile_sums: wp.array[wp.vec2f],
+        first: wp.array[wp.float32],
+        second: wp.array[wp.float32],
     ):
         tile, lane = wp.tid()
         i = tile_start[tile] + lane
@@ -164,7 +155,13 @@ def _create_tile_dot_kernel(tile_size: int):
         s0 = wp.tile_sum(wp.tile(v0))
         s1 = wp.tile_sum(wp.tile(v1))
         if lane == 0:
-            tile_sums[tile] = wp.vec2f(s0[0], s1[0])
+            if single_tile:
+                # The tile is the whole component
+                component = tile_component[tile]
+                first[component] = s0[0]
+                second[component] = s1[0]
+            else:
+                tile_sums[tile] = wp.vec2f(s0[0], s1[0])
 
     return _dot_component_tiles
 
@@ -229,6 +226,7 @@ class DeformableCR:
         )
         self._tile_size = tile_size
         self._tile_count = int(tile_offsets[-1])
+        self._single_tile = bool(np.all(tiles_per_component == 1))
         self._component_count = component_count
         self._tile_offsets = wp.array(tile_offsets, dtype=wp.int32, device=device)
         self._tile_component = wp.array(tile_component, dtype=wp.int32, device=device)
@@ -244,7 +242,6 @@ class DeformableCR:
         self._ap = wp.zeros_like(self.residual)
         self._y = wp.zeros_like(self.residual)
         self._tile_sums = wp.zeros(max(self._tile_count, 1), dtype=wp.vec2f, device=device)
-        self._sums = wp.zeros(max(component_count, 1), dtype=wp.vec2f, device=device)
         self._residual_norm_sq = wp.zeros(max(component_count, 1), dtype=wp.float32, device=device)
         self._z_az_new = wp.zeros_like(self._residual_norm_sq)
         self._z_az_old = wp.zeros_like(self._residual_norm_sq)
@@ -255,6 +252,8 @@ class DeformableCR:
         """Run the fixed-count CR iterations with preconditioner ``M``."""
         A, b, x = self._A, self._b, self._x
         r, z, az, p, ap, y = self.residual, self._z, self._az, self._p, self._ap, self._y
+        # The products of consecutive iterations alternate between two buffers
+        z_az_old, z_az_new = self._z_az_old, self._z_az_new
 
         A.matvec(x, b, r, -1.0, 1.0)
         if self._initial_projection is not None:
@@ -263,12 +262,12 @@ class DeformableCR:
         y.zero_()
         M.matvec(r, z, z, 1.0, 0.0)
         A.matvec(z, az, az, 1.0, 0.0)
-        self._dot(r, r, z, az, self._residual_norm_sq, self._z_az_new)
+        self._dot(r, r, z, az, self._residual_norm_sq, z_az_new)
         p.assign(z)
         ap.assign(az)
 
         for iteration in range(self._iterations):
-            self._z_az_old.assign(self._z_az_new)
+            z_az_old, z_az_new = z_az_new, z_az_old
             M.matvec(ap, y, y, 1.0, 0.0)
             # The first product only fills the shared two-product reduction.
             self._dot(ap, y, ap, y, self._unused_product, self._y_ap)
@@ -278,7 +277,7 @@ class DeformableCR:
                 inputs=[
                     self._entry_component,
                     self._residual_norm_sq,
-                    self._z_az_old,
+                    z_az_old,
                     self._y_ap,
                     p,
                     ap,
@@ -290,15 +289,15 @@ class DeformableCR:
             )
             if iteration + 1 < self._iterations:
                 A.matvec(z, az, az, 1.0, 0.0)
-                self._dot(r, r, z, az, self._residual_norm_sq, self._z_az_new)
+                self._dot(r, r, z, az, self._residual_norm_sq, z_az_new)
                 wp.launch(
                     _update_direction,
                     dim=x.shape[0],
                     inputs=[
                         self._entry_component,
                         self._residual_norm_sq,
-                        self._z_az_old,
-                        self._z_az_new,
+                        z_az_old,
+                        z_az_new,
                         z,
                         az,
                         _RESIDUAL_FLOOR_SQ,
@@ -331,22 +330,18 @@ class DeformableCR:
                     b0,
                     a1,
                     b1,
+                    self._single_tile,
                 ],
-                outputs=[self._tile_sums],
+                outputs=[self._tile_sums, first, second],
                 block_dim=self._tile_size,
                 device=self._device,
             )
+        if self._single_tile:
+            return
         wp.launch(
             _sum_component_tiles,
             dim=self._component_count,
             inputs=[self._tile_offsets, self._tile_sums],
-            outputs=[self._sums],
-            device=self._device,
-        )
-        wp.launch(
-            _split_sums,
-            dim=self._component_count,
-            inputs=[self._sums],
             outputs=[first, second],
             device=self._device,
         )
