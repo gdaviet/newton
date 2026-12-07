@@ -218,6 +218,8 @@ class DeformableContacts:
         time_step: wp.array[wp.float32],
         stabilization_fraction: float,
         dead_zone: float,
+        filter_q: wp.array[wp.vec3f] | None = None,
+        rows: ParticleContactRows | None = None,
     ) -> None:
         """Load the soft contacts of one time step into the rigid-soft rows.
 
@@ -231,7 +233,7 @@ class DeformableContacts:
             stabilization_fraction: Fraction of the contact penetration corrected in one step.
             dead_zone: Symmetric contact distance dead zone of the stabilization [m].
         """
-        rows = self._rows
+        rows = self._rows if rows is None else rows
         if rows.rigid_capacity == 0:
             return
         if contacts is None or contacts.soft_contact_max == 0:
@@ -286,6 +288,8 @@ class DeformableContacts:
                 self._contact_exits,
                 particle_q,
                 particle_qd,
+                particle_q if filter_q is None else filter_q,
+                0.0 if filter_q is None else 1.0,
                 model.particle_radius,
                 model.particle_flags,
                 self.newton_to_packed,

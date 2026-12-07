@@ -21,6 +21,7 @@ from ....core.materials import MaterialMixMode
 from ..types import ParticleContactRows
 from .contact import ColliderMeshTopology, DeformableContacts
 from .contact_filter import surface_face_sides
+from .contact_kernels import _activate_rechecked_rows, _predict_particle_positions
 from .penetration import DeformablePenetrationLimiter
 from .self_contact import DeformableSelfContacts
 from .system import DeformableSystem
@@ -121,6 +122,9 @@ class DeformableProblem:
         """Detector of the self-contact candidates of the deformable surfaces, with self-contacts or
         penetration-free contacts."""
         self._load_self_contacts = config.deformable_enable_self_contact
+        self._recheck_contacts = config.deformable_contact_recheck_interval > 0
+        self._candidate_rows: ParticleContactRows | None = None
+        self._predicted_q: wp.array[wp.vec3f] | None = None
         if self._load_self_contacts and model.tri_count < 1:
             raise ValueError("LOX deformable self-contacts require a triangulated surface.")
         if model.tri_count > 0 and (
@@ -246,6 +250,19 @@ class DeformableProblem:
             attachment_max_correction: Largest offset component of a hard attachment corrected in one step [m].
         """
         full_inverse_weight = self.system.data.full_inverse_weight
+        self._loaded = (contacts, state.particle_q, state.particle_qd, time_step, stabilization_fraction, dead_zone)
+        if self._recheck_contacts:
+            # The conditional splitting loop cannot allocate, so the candidate rows of the reruns are sized here
+            rows = self.contact_rows
+            if (
+                self._candidate_rows is None
+                or self._candidate_rows.capacity != rows.rigid_capacity + rows.self_capacity
+            ):
+                self._candidate_rows = ParticleContactRows(
+                    rows.rigid_capacity, rows.self_capacity, self.num_worlds, self.device
+                )
+            if self._predicted_q is None or self._predicted_q.shape != state.particle_q.shape:
+                self._predicted_q = wp.empty_like(state.particle_q)
         if self.penetration_limiter is not None:
             self.penetration_limiter.bind_rigid_contacts(contacts)
         self.contacts.load(
@@ -269,6 +286,7 @@ class DeformableProblem:
                 full_inverse_weight,
                 time_step,
                 dead_zone,
+                record_rejected=self._recheck_contacts,
             )
         self.contacts.load_attachments(
             state.particle_q,
@@ -279,6 +297,111 @@ class DeformableProblem:
             attachment_max_correction,
         )
         self.contacts.finish(problem_data, body_vector_index, full_inverse_weight, self.particle_unilateral_count)
+
+    def recheck_contacts(
+        self,
+        projected_velocity: wp.array[wp.vec3f],
+        world_active: wp.array[wp.bool],
+        problem_data: LOXProblemData,
+        body_vector_index: wp.array[wp.int32],
+        momentum_trial: wp.array[wp.vec3f] | None,
+        momentum_previous: wp.array[wp.vec3f] | None,
+        activated: wp.array[wp.int32],
+    ) -> None:
+        """Rerun the normal cone tests of the contact candidates at the positions that the projected velocities
+        predict at the end of the step, and activate the rows that pass them.
+
+        The activated rows keep the begin-step gap and bias, start from a zero reaction, and add to the
+        incidence counts; ``activated`` is set when any row activates.
+        """
+        contacts, particle_q, particle_qd, time_step, stabilization_fraction, dead_zone = self._loaded
+        rows = self.contact_rows
+        candidate_capacity = rows.rigid_capacity + rows.self_capacity
+        if candidate_capacity == 0:
+            return
+        candidates = self._candidate_rows
+        topology = self.system.topology
+        wp.launch(
+            _predict_particle_positions,
+            dim=particle_q.shape[0],
+            inputs=[
+                particle_q,
+                particle_qd,
+                topology.newton_to_packed,
+                topology.packed_solve_world,
+                projected_velocity,
+                time_step,
+            ],
+            outputs=[self._predicted_q],
+            device=self.device,
+        )
+        full_inverse_weight = self.system.data.full_inverse_weight
+        self.contacts.load(
+            contacts,
+            particle_q,
+            particle_qd,
+            full_inverse_weight,
+            body_vector_index,
+            time_step,
+            stabilization_fraction,
+            dead_zone,
+            filter_q=self._predicted_q,
+            rows=candidates,
+        )
+        if self._load_self_contacts:
+            self.self_contacts.load(
+                candidates,
+                particle_q,
+                particle_qd,
+                topology.newton_to_packed,
+                topology.packed_solve_world,
+                full_inverse_weight,
+                time_step,
+                dead_zone,
+                filter_q=self._predicted_q,
+            )
+        wp.launch(
+            _activate_rechecked_rows,
+            dim=candidate_capacity,
+            inputs=[
+                candidates.status,
+                candidates.world,
+                candidates.particle,
+                candidates.coefficient,
+                candidates.body,
+                candidates.shape,
+                candidates.frame,
+                candidates.body_jacobian,
+                candidates.gap,
+                candidates.bias,
+                candidates.friction,
+                world_active,
+                body_vector_index,
+                full_inverse_weight,
+            ],
+            outputs=[
+                rows.status,
+                rows.world,
+                rows.particle,
+                rows.coefficient,
+                rows.body,
+                rows.shape,
+                rows.frame,
+                rows.body_jacobian,
+                rows.gap,
+                rows.bias,
+                rows.friction,
+                rows.reaction,
+                rows.world_count,
+                problem_data.body_incidence,
+                problem_data.particle_incidence,
+                problem_data.particle_weight_sum,
+                momentum_trial,
+                momentum_previous,
+                activated,
+            ],
+            device=self.device,
+        )
 
     def build_consensus_weights(self) -> None:
         """Select the consensus weights of the particles touched by contact rows and factorize the candidate

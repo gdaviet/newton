@@ -140,6 +140,17 @@ def _proximal_window_iterations(window: float, max_iterations: int) -> int:
     return math.ceil(window * max_iterations * (1.0 - 4.0 * np.finfo(np.float64).eps))
 
 
+@wp.kernel
+def _advance_recheck_counter(
+    interval: wp.int32,
+    counter: wp.array[wp.int32],
+    condition: wp.array[wp.int32],
+):
+    count = counter[0] + 1
+    counter[0] = count
+    condition[0] = wp.where(count % interval == 0, 1, 0)
+
+
 class LOXSolver:
     """Run a fixed LOX splitting solve on one frozen linearization.
 
@@ -324,6 +335,9 @@ class LOXSolver:
         )
         self._build_projection_schedule()
         self._iteration_condition = wp.zeros(1, dtype=wp.int32, device=self._device)
+        self._recheck_counter = wp.zeros(1, dtype=wp.int32, device=self._device)
+        self._recheck_condition = wp.zeros(1, dtype=wp.int32, device=self._device)
+        self._recheck_activated = wp.zeros(1, dtype=wp.int32, device=self._device)
         self._cudss_first_iteration = (
             self._deformables is not None and config.deformable_linear_solver == "cudss_then_cr"
         )
@@ -619,6 +633,7 @@ class LOXSolver:
         """
         del contacts
         self._begin_time_step()
+        self._recheck_counter.zero_()
 
         # Reset the per-world solver state from the inertial velocity guess and assemble the smooth system.
         # A failed world stays failed until a reset
@@ -973,8 +988,38 @@ class LOXSolver:
         # Update the splitting dual, the structural multipliers, and the effort counters
         self._update_multipliers()
 
+        # Rerun the contact cone tests at the predicted positions every few iterations
+        self._recheck_contacts()
+
         # Check convergence
         self._update_convergence_status(conditional)
+
+    def _recheck_contacts(self) -> None:
+        interval = self._config.deformable_contact_recheck_interval
+        if interval <= 0 or self._deformables is None:
+            return
+        wp.launch(
+            _advance_recheck_counter,
+            dim=1,
+            inputs=[interval],
+            outputs=[self._recheck_counter, self._recheck_condition],
+            device=self._device,
+        )
+        wp.capture_if(self._recheck_condition, self._run_contact_recheck)
+
+    def _run_contact_recheck(self) -> None:
+        self._recheck_activated.zero_()
+        nesterov = self._projection.nesterov
+        self._deformables.recheck_contacts(
+            self._data.particles.projected_velocity,
+            self._data.state.world_active,
+            self._problem.data,
+            self._problem.system.data.body_vector_index,
+            nesterov._data.particle_trial if nesterov is not None else None,
+            nesterov._data.particle_previous if nesterov is not None else None,
+            self._recheck_activated,
+        )
+        wp.capture_if(self._recheck_activated, self._projection.refresh)
 
     def _update_candidate(self, conditional: bool = False, use_cudss: bool = False) -> None:
         """Solve the smooth system for the candidate twist and the candidate particle velocities, and clear the

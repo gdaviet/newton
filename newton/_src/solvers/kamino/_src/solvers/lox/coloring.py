@@ -489,6 +489,58 @@ def _commit_particle_repairs(
 
 
 @wp.kernel
+def _color_new_particle_rows(
+    # Inputs:
+    color_count: int,
+    row_world: wp.array[wp.int32],
+    row_status: wp.array[wp.int32],
+    particle: wp.array2d[wp.int32],
+    coefficient: wp.array2d[wp.float32],
+    body: wp.array[wp.int32],
+    # Outputs:
+    row_color: wp.array[wp.int32],
+    occupancy: wp.array2d[wp.int32],
+    particle_occupancy: wp.array2d[wp.int32],
+    world_color_count: wp.array2d[wp.int32],
+    particle_weight_sum: wp.array2d[wp.float32],
+):
+    """Color the active rows without a color, which activated after the coloring, keeping the other colors.
+
+    A row takes the first color that none of its endpoints occupies, or else the least occupied one.
+    """
+    row = wp.tid()
+    if row_status[row] != ParticleContactStatus.ACTIVE or row_color[row] != _NO_COLOR:
+        return
+    bid = body[row]
+    best = int(0)
+    best_load = int(-1)
+    for color in range(color_count):
+        load = int(0)
+        if bid >= 0:
+            load += occupancy[bid, color]
+        for slot in range(4):
+            if _is_unique_particle(particle, row, slot):
+                load += particle_occupancy[particle[row, slot], color]
+        if best_load < 0 or load < best_load:
+            best = color
+            best_load = load
+            if load == 0:
+                break
+    row_color[row] = best
+    if world_color_count:
+        wp.atomic_add(world_color_count, row_world[row], best, 1)
+    if bid >= 0:
+        wp.atomic_add(occupancy, bid, best, 1)
+    for slot in range(4):
+        pid = particle[row, slot]
+        if _is_unique_particle(particle, row, slot):
+            wp.atomic_add(particle_occupancy, pid, best, 1)
+        weight = wp.abs(coefficient[row, slot])
+        if pid >= 0 and weight > PARTICLE_COEFFICIENT_TOLERANCE:
+            wp.atomic_add(particle_weight_sum, pid, best, weight)
+
+
+@wp.kernel
 def _accumulate_particle_weight_sums(
     # Inputs:
     row_status: wp.array[wp.int32],
@@ -713,6 +765,30 @@ class RowColoring:
                 outputs=[data.particle_weight_sum],
                 device=self.device,
             )
+
+    def add_particle_rows(self) -> None:
+        """Color the particle contact rows activated since :meth:`build` and sort the particle rows by color again.
+
+        The other rows keep their colors, so the coloring of the activated rows is approximate.
+        """
+        data = self._data
+        rows = self.problem_data.particle_contact_rows
+        if rows is None or rows.capacity == 0:
+            return
+        wp.launch(
+            _color_new_particle_rows,
+            dim=rows.capacity,
+            inputs=[self.color_count, rows.world, rows.status, rows.particle, rows.coefficient, rows.body],
+            outputs=[
+                data.particle.color,
+                data.occupancy,
+                data.particle_occupancy,
+                data.world_color_count,
+                data.particle_weight_sum,
+            ],
+            device=self.device,
+        )
+        compact_colored_rows(data.particle, self.color_count, self.device)
 
     ###
     # Internals

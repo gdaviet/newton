@@ -14,6 +14,7 @@ edges with their opposite interpolation coefficients.
 
 from __future__ import annotations
 
+from functools import cache
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -262,110 +263,247 @@ def _warn_candidate_buffer_overflow(
         )
 
 
-@wp.kernel
-def _load_self_contacts(
-    # Inputs:
-    row_offset: wp.int32,
-    vertex_capacity: wp.int32,
-    vertex_records: wp.array[wp.int32],
-    edge_records: wp.array[wp.int32],
-    particle_q: wp.array[wp.vec3f],
-    particle_q_rest: wp.array[wp.vec3f],
-    particle_qd: wp.array[wp.vec3f],
-    particle_flags: wp.array[wp.int32],
-    tri_indices: wp.array2d[wp.int32],
-    edge_indices: wp.array2d[wp.int32],
-    adjacency: MeshAdjacencyData,
-    face_side: wp.array[wp.float32],
-    particle_volume: wp.array[wp.int32],
-    normal_cone_filtering: wp.bool,
-    normal_cone_filtering_min_distance: wp.float32,
-    newton_to_packed: wp.array[wp.int32],
-    particle_world: wp.array[wp.int32],
-    particle_inverse_weight: wp.array[wp.float32],
-    margin: wp.float32,
-    gap: wp.float32,
-    edge_parallel_epsilon: wp.float32,
-    model_time_dt: wp.array[wp.float32],
-    stabilization_fraction: wp.float32,
-    max_separation_velocity: wp.float32,
-    dead_zone: wp.float32,
-    friction: wp.float32,
-    restitution: wp.float32,
-    # Outputs:
-    row_world: wp.array[wp.int32],
-    row_status: wp.array[wp.int32],
-    row_particle: wp.array2d[wp.int32],
-    row_coefficient: wp.array2d[wp.float32],
-    row_body: wp.array[wp.int32],
-    row_shape: wp.array[wp.int32],
-    row_frame: wp.array[wp.mat33f],
-    row_body_jacobian: wp.array[mat36f],
-    row_gap: wp.array[wp.float32],
-    row_bias: wp.array[wp.vec3f],
-    row_friction: wp.array[wp.float32],
-    row_reaction: wp.array[wp.vec3f],
-):
-    """Load the filtered vertex-triangle and edge-edge candidates of the time step into self-contact rows.
+@cache
+def make_load_self_contacts_kernel(rerun: bool):
+    """Return the load kernel of the self-contact candidates, or with ``rerun`` the kernel that reruns the cone
+    tests of the candidates that failed them at the load."""
 
-    Each row targets the margin. The candidates beyond the detection distance or outside the normal
-    cones of their surface features leave their rows unused.
-    """
-    candidate = wp.tid()
-    row = row_offset + candidate
-    # The consumers read the rows with an active status only; the row writer fills every field of
-    # the kept candidates
-    row_world[row] = -1
-    row_status[row] = ParticleContactStatus.UNUSED
+    @wp.kernel
+    def load_self_contacts(
+        # Inputs:
+        row_offset: wp.int32,
+        vertex_capacity: wp.int32,
+        vertex_records: wp.array[wp.int32],
+        edge_records: wp.array[wp.int32],
+        particle_q: wp.array[wp.vec3f],
+        filter_q: wp.array[wp.vec3f],
+        rejected_list: wp.array[wp.int32],
+        rejected_count: wp.array[wp.int32],
+        particle_q_rest: wp.array[wp.vec3f],
+        particle_qd: wp.array[wp.vec3f],
+        particle_flags: wp.array[wp.int32],
+        tri_indices: wp.array2d[wp.int32],
+        edge_indices: wp.array2d[wp.int32],
+        adjacency: MeshAdjacencyData,
+        face_side: wp.array[wp.float32],
+        particle_volume: wp.array[wp.int32],
+        normal_cone_filtering: wp.bool,
+        normal_cone_filtering_min_distance: wp.float32,
+        newton_to_packed: wp.array[wp.int32],
+        particle_world: wp.array[wp.int32],
+        particle_inverse_weight: wp.array[wp.float32],
+        margin: wp.float32,
+        gap: wp.float32,
+        edge_parallel_epsilon: wp.float32,
+        model_time_dt: wp.array[wp.float32],
+        stabilization_fraction: wp.float32,
+        max_separation_velocity: wp.float32,
+        dead_zone: wp.float32,
+        friction: wp.float32,
+        restitution: wp.float32,
+        # Outputs:
+        row_world: wp.array[wp.int32],
+        row_status: wp.array[wp.int32],
+        row_particle: wp.array2d[wp.int32],
+        row_coefficient: wp.array2d[wp.float32],
+        row_body: wp.array[wp.int32],
+        row_shape: wp.array[wp.int32],
+        row_frame: wp.array[wp.mat33f],
+        row_body_jacobian: wp.array[mat36f],
+        row_gap: wp.array[wp.float32],
+        row_bias: wp.array[wp.vec3f],
+        row_friction: wp.array[wp.float32],
+        row_reaction: wp.array[wp.vec3f],
+    ):
+        """Load the filtered vertex-triangle and edge-edge candidates of the time step into self-contact rows.
 
-    if candidate < vertex_capacity:
-        vertex = vertex_records[2 * candidate]
-        triangle = vertex_records[2 * candidate + 1]
-        if vertex < 0 or triangle < 0 or get_vertex_num_adjacent_edges(adjacency, vertex) == 0:
+        Each row targets the margin. The candidates beyond the detection distance or outside the normal
+        cones of their surface features leave their rows unused.
+        """
+        candidate = wp.tid()
+        if wp.static(rerun):
+            # A rerun of the cone tests visits the candidates that failed them at the load
+            if candidate >= rejected_count[0]:
+                return
+            candidate = rejected_list[candidate]
+        row = row_offset + candidate
+        # The consumers read the rows with an active status only; the row writer fills every field of
+        # the kept candidates
+        if wp.static(not rerun):
+            row_world[row] = -1
+            row_status[row] = ParticleContactStatus.UNUSED
+
+        if candidate < vertex_capacity:
+            vertex = vertex_records[2 * candidate]
+            triangle = vertex_records[2 * candidate + 1]
+            if vertex < 0 or triangle < 0 or get_vertex_num_adjacent_edges(adjacency, vertex) == 0:
+                return
+            triangle_0 = tri_indices[triangle, 0]
+            triangle_1 = tri_indices[triangle, 1]
+            triangle_2 = tri_indices[triangle, 2]
+            closest, barycentric, _feature = triangle_closest_point(
+                particle_q[triangle_0], particle_q[triangle_1], particle_q[triangle_2], particle_q[vertex]
+            )
+            difference = particle_q[vertex] - closest
+            distance = wp.length(difference)
+            if distance <= SOFT_CONTACT_GEOMETRY_EPSILON or distance >= margin + gap:
+                return
+            normal = difference / distance
+            if normal_cone_filtering:
+                vertex_particles = wp.vec3i(vertex, -1, -1)
+                vertex_weights = wp.vec3(1.0, 0.0, 0.0)
+                triangle_particles = wp.vec3i(triangle_0, triangle_1, triangle_2)
+                same_volume = (
+                    particle_volume
+                    and particle_volume[vertex] >= 0
+                    and particle_volume[vertex] == particle_volume[triangle_0]
+                )
+                if wp.static(not rerun) and same_volume:
+                    # Only intrabody pairs can face across the material in the rest pose.
+                    rest_closest, rest_barycentric, _rest_feature = triangle_closest_point(
+                        particle_q_rest[triangle_0],
+                        particle_q_rest[triangle_1],
+                        particle_q_rest[triangle_2],
+                        particle_q_rest[vertex],
+                    )
+                    if surface_point_is_behind(
+                        triangle_particles,
+                        rest_barycentric,
+                        rest_closest,
+                        particle_q_rest[vertex],
+                        particle_q_rest,
+                        tri_indices,
+                        edge_indices,
+                        adjacency,
+                        face_side,
+                    ) or surface_point_is_behind(
+                        vertex_particles,
+                        vertex_weights,
+                        particle_q_rest[vertex],
+                        rest_closest,
+                        particle_q_rest,
+                        tri_indices,
+                        edge_indices,
+                        adjacency,
+                        face_side,
+                    ):
+                        return
+                keep, normal = _filter_pair_normal(
+                    vertex_particles,
+                    vertex_weights,
+                    triangle_particles,
+                    barycentric,
+                    normal,
+                    filter_q,
+                    tri_indices,
+                    edge_indices,
+                    adjacency,
+                    face_side,
+                    distance > normal_cone_filtering_min_distance,
+                )
+                if not keep:
+                    if wp.static(not rerun) and rejected_list:
+                        rejected_list[wp.atomic_add(rejected_count, 0, 1)] = candidate
+                    return
+            _write_self_contact(
+                row,
+                wp.vec4i(triangle_0, triangle_1, triangle_2, vertex),
+                wp.vec4f(-barycentric[0], -barycentric[1], -barycentric[2], 1.0),
+                normal,
+                wp.dot(normal, difference) - margin,
+                particle_qd,
+                particle_flags,
+                newton_to_packed,
+                particle_world,
+                particle_inverse_weight,
+                model_time_dt,
+                stabilization_fraction,
+                max_separation_velocity,
+                dead_zone,
+                friction,
+                restitution,
+                row_world,
+                row_status,
+                row_particle,
+                row_coefficient,
+                row_frame,
+                row_gap,
+                row_bias,
+                row_friction,
+                row_body,
+                row_shape,
+                row_body_jacobian,
+                row_reaction,
+            )
             return
-        triangle_0 = tri_indices[triangle, 0]
-        triangle_1 = tri_indices[triangle, 1]
-        triangle_2 = tri_indices[triangle, 2]
-        closest, barycentric, _feature = triangle_closest_point(
-            particle_q[triangle_0], particle_q[triangle_1], particle_q[triangle_2], particle_q[vertex]
+
+        edge_candidate = candidate - vertex_capacity
+        edge_0 = edge_records[2 * edge_candidate]
+        edge_1 = edge_records[2 * edge_candidate + 1]
+        # The detector records both orders of a pair; one row per pair is kept
+        if edge_0 < 0 or edge_1 < 0 or edge_0 >= edge_1:
+            return
+        edge_0_vertex_0 = edge_indices[edge_0, 2]
+        edge_0_vertex_1 = edge_indices[edge_0, 3]
+        edge_1_vertex_0 = edge_indices[edge_1, 2]
+        edge_1_vertex_1 = edge_indices[edge_1, 3]
+        closest = wp.closest_point_edge_edge(
+            particle_q[edge_0_vertex_0],
+            particle_q[edge_0_vertex_1],
+            particle_q[edge_1_vertex_0],
+            particle_q[edge_1_vertex_1],
+            edge_parallel_epsilon,
         )
-        difference = particle_q[vertex] - closest
-        distance = wp.length(difference)
+        parameter_0 = closest[0]
+        parameter_1 = closest[1]
+        distance = closest[2]
         if distance <= SOFT_CONTACT_GEOMETRY_EPSILON or distance >= margin + gap:
             return
-        normal = difference / distance
+        point_0 = (1.0 - parameter_0) * particle_q[edge_0_vertex_0] + parameter_0 * particle_q[edge_0_vertex_1]
+        point_1 = (1.0 - parameter_1) * particle_q[edge_1_vertex_0] + parameter_1 * particle_q[edge_1_vertex_1]
+        normal = (point_0 - point_1) / distance
         if normal_cone_filtering:
-            vertex_particles = wp.vec3i(vertex, -1, -1)
-            vertex_weights = wp.vec3(1.0, 0.0, 0.0)
-            triangle_particles = wp.vec3i(triangle_0, triangle_1, triangle_2)
+            particles_0 = wp.vec3i(edge_0_vertex_0, edge_0_vertex_1, -1)
+            weights_0 = wp.vec3(1.0 - parameter_0, parameter_0, 0.0)
+            particles_1 = wp.vec3i(edge_1_vertex_0, edge_1_vertex_1, -1)
+            weights_1 = wp.vec3(1.0 - parameter_1, parameter_1, 0.0)
             same_volume = (
                 particle_volume
-                and particle_volume[vertex] >= 0
-                and particle_volume[vertex] == particle_volume[triangle_0]
+                and particle_volume[edge_0_vertex_0] >= 0
+                and particle_volume[edge_0_vertex_0] == particle_volume[edge_1_vertex_0]
             )
-            if same_volume:
+            if wp.static(not rerun) and same_volume:
                 # Only intrabody pairs can face across the material in the rest pose.
-                rest_closest, rest_barycentric, _rest_feature = triangle_closest_point(
-                    particle_q_rest[triangle_0],
-                    particle_q_rest[triangle_1],
-                    particle_q_rest[triangle_2],
-                    particle_q_rest[vertex],
+                rest_closest = wp.closest_point_edge_edge(
+                    particle_q_rest[edge_0_vertex_0],
+                    particle_q_rest[edge_0_vertex_1],
+                    particle_q_rest[edge_1_vertex_0],
+                    particle_q_rest[edge_1_vertex_1],
+                    edge_parallel_epsilon,
                 )
+                rest_parameter_0 = rest_closest[0]
+                rest_parameter_1 = rest_closest[1]
+                rest_point_0 = (1.0 - rest_parameter_0) * particle_q_rest[
+                    edge_0_vertex_0
+                ] + rest_parameter_0 * particle_q_rest[edge_0_vertex_1]
+                rest_point_1 = (1.0 - rest_parameter_1) * particle_q_rest[
+                    edge_1_vertex_0
+                ] + rest_parameter_1 * particle_q_rest[edge_1_vertex_1]
                 if surface_point_is_behind(
-                    triangle_particles,
-                    rest_barycentric,
-                    rest_closest,
-                    particle_q_rest[vertex],
+                    particles_0,
+                    wp.vec3(1.0 - rest_parameter_0, rest_parameter_0, 0.0),
+                    rest_point_0,
+                    rest_point_1,
                     particle_q_rest,
                     tri_indices,
                     edge_indices,
                     adjacency,
                     face_side,
                 ) or surface_point_is_behind(
-                    vertex_particles,
-                    vertex_weights,
-                    particle_q_rest[vertex],
-                    rest_closest,
+                    particles_1,
+                    wp.vec3(1.0 - rest_parameter_1, rest_parameter_1, 0.0),
+                    rest_point_1,
+                    rest_point_0,
                     particle_q_rest,
                     tri_indices,
                     edge_indices,
@@ -374,12 +512,12 @@ def _load_self_contacts(
                 ):
                     return
             keep, normal = _filter_pair_normal(
-                vertex_particles,
-                vertex_weights,
-                triangle_particles,
-                barycentric,
+                particles_0,
+                weights_0,
+                particles_1,
+                weights_1,
                 normal,
-                particle_q,
+                filter_q,
                 tri_indices,
                 edge_indices,
                 adjacency,
@@ -387,13 +525,15 @@ def _load_self_contacts(
                 distance > normal_cone_filtering_min_distance,
             )
             if not keep:
+                if wp.static(not rerun) and rejected_list:
+                    rejected_list[wp.atomic_add(rejected_count, 0, 1)] = candidate
                 return
         _write_self_contact(
             row,
-            wp.vec4i(triangle_0, triangle_1, triangle_2, vertex),
-            wp.vec4f(-barycentric[0], -barycentric[1], -barycentric[2], 1.0),
+            wp.vec4i(edge_0_vertex_0, edge_0_vertex_1, edge_1_vertex_0, edge_1_vertex_1),
+            wp.vec4f(1.0 - parameter_0, parameter_0, -1.0 + parameter_1, -parameter_1),
             normal,
-            wp.dot(normal, difference) - margin,
+            wp.dot(normal, point_0 - point_1) - margin,
             particle_qd,
             particle_flags,
             newton_to_packed,
@@ -418,132 +558,12 @@ def _load_self_contacts(
             row_body_jacobian,
             row_reaction,
         )
-        return
 
-    edge_candidate = candidate - vertex_capacity
-    edge_0 = edge_records[2 * edge_candidate]
-    edge_1 = edge_records[2 * edge_candidate + 1]
-    # The detector records both orders of a pair; one row per pair is kept
-    if edge_0 < 0 or edge_1 < 0 or edge_0 >= edge_1:
-        return
-    edge_0_vertex_0 = edge_indices[edge_0, 2]
-    edge_0_vertex_1 = edge_indices[edge_0, 3]
-    edge_1_vertex_0 = edge_indices[edge_1, 2]
-    edge_1_vertex_1 = edge_indices[edge_1, 3]
-    closest = wp.closest_point_edge_edge(
-        particle_q[edge_0_vertex_0],
-        particle_q[edge_0_vertex_1],
-        particle_q[edge_1_vertex_0],
-        particle_q[edge_1_vertex_1],
-        edge_parallel_epsilon,
-    )
-    parameter_0 = closest[0]
-    parameter_1 = closest[1]
-    distance = closest[2]
-    if distance <= SOFT_CONTACT_GEOMETRY_EPSILON or distance >= margin + gap:
-        return
-    point_0 = (1.0 - parameter_0) * particle_q[edge_0_vertex_0] + parameter_0 * particle_q[edge_0_vertex_1]
-    point_1 = (1.0 - parameter_1) * particle_q[edge_1_vertex_0] + parameter_1 * particle_q[edge_1_vertex_1]
-    normal = (point_0 - point_1) / distance
-    if normal_cone_filtering:
-        particles_0 = wp.vec3i(edge_0_vertex_0, edge_0_vertex_1, -1)
-        weights_0 = wp.vec3(1.0 - parameter_0, parameter_0, 0.0)
-        particles_1 = wp.vec3i(edge_1_vertex_0, edge_1_vertex_1, -1)
-        weights_1 = wp.vec3(1.0 - parameter_1, parameter_1, 0.0)
-        same_volume = (
-            particle_volume
-            and particle_volume[edge_0_vertex_0] >= 0
-            and particle_volume[edge_0_vertex_0] == particle_volume[edge_1_vertex_0]
-        )
-        if same_volume:
-            # Only intrabody pairs can face across the material in the rest pose.
-            rest_closest = wp.closest_point_edge_edge(
-                particle_q_rest[edge_0_vertex_0],
-                particle_q_rest[edge_0_vertex_1],
-                particle_q_rest[edge_1_vertex_0],
-                particle_q_rest[edge_1_vertex_1],
-                edge_parallel_epsilon,
-            )
-            rest_parameter_0 = rest_closest[0]
-            rest_parameter_1 = rest_closest[1]
-            rest_point_0 = (1.0 - rest_parameter_0) * particle_q_rest[
-                edge_0_vertex_0
-            ] + rest_parameter_0 * particle_q_rest[edge_0_vertex_1]
-            rest_point_1 = (1.0 - rest_parameter_1) * particle_q_rest[
-                edge_1_vertex_0
-            ] + rest_parameter_1 * particle_q_rest[edge_1_vertex_1]
-            if surface_point_is_behind(
-                particles_0,
-                wp.vec3(1.0 - rest_parameter_0, rest_parameter_0, 0.0),
-                rest_point_0,
-                rest_point_1,
-                particle_q_rest,
-                tri_indices,
-                edge_indices,
-                adjacency,
-                face_side,
-            ) or surface_point_is_behind(
-                particles_1,
-                wp.vec3(1.0 - rest_parameter_1, rest_parameter_1, 0.0),
-                rest_point_1,
-                rest_point_0,
-                particle_q_rest,
-                tri_indices,
-                edge_indices,
-                adjacency,
-                face_side,
-            ):
-                return
-        keep, normal = _filter_pair_normal(
-            particles_0,
-            weights_0,
-            particles_1,
-            weights_1,
-            normal,
-            particle_q,
-            tri_indices,
-            edge_indices,
-            adjacency,
-            face_side,
-            distance > normal_cone_filtering_min_distance,
-        )
-        if not keep:
-            return
-    _write_self_contact(
-        row,
-        wp.vec4i(edge_0_vertex_0, edge_0_vertex_1, edge_1_vertex_0, edge_1_vertex_1),
-        wp.vec4f(1.0 - parameter_0, parameter_0, -1.0 + parameter_1, -parameter_1),
-        normal,
-        wp.dot(normal, point_0 - point_1) - margin,
-        particle_qd,
-        particle_flags,
-        newton_to_packed,
-        particle_world,
-        particle_inverse_weight,
-        model_time_dt,
-        stabilization_fraction,
-        max_separation_velocity,
-        dead_zone,
-        friction,
-        restitution,
-        row_world,
-        row_status,
-        row_particle,
-        row_coefficient,
-        row_frame,
-        row_gap,
-        row_bias,
-        row_friction,
-        row_body,
-        row_shape,
-        row_body_jacobian,
-        row_reaction,
-    )
+    ###
+    # Interfaces
+    ###
 
-
-###
-# Interfaces
-###
+    return load_self_contacts
 
 
 class DeformableSelfContacts:
@@ -635,6 +655,10 @@ class DeformableSelfContacts:
         """Number of edge-edge candidates."""
         self.capacity = self.vertex_capacity + self.edge_capacity
         """Number of self-contact rows."""
+        self.rejected_list = wp.zeros(max(self.capacity, 1), dtype=wp.int32, device=self.device)
+        """Candidates that failed only the normal cone tests at the last load, the first :attr:`rejected_count`."""
+        self.rejected_count = wp.zeros(1, dtype=wp.int32, device=self.device)
+        """Number of listed candidates."""
         self._overflow_warning_emitted = wp.zeros(2, dtype=wp.int32, device=self.device)
 
     ###
@@ -667,6 +691,8 @@ class DeformableSelfContacts:
         particle_inverse_weight: wp.array[wp.float32],
         time_step: wp.array[wp.float32],
         dead_zone: float,
+        filter_q: wp.array[wp.vec3f] | None = None,
+        record_rejected: bool = False,
     ) -> None:
         """Load the detected candidates into the self-contact rows, after the rigid-soft rows.
 
@@ -679,12 +705,18 @@ class DeformableSelfContacts:
             particle_inverse_weight: Inverse weight of each packed particle; zero for prescribed particles.
             time_step: Time step of each world [s].
             dead_zone: Symmetric contact distance dead zone of the stabilization [m].
+            filter_q: Particle positions of the cone tests, to rerun them on the candidates that failed them at
+                the last load, or ``None`` to load every candidate at ``particle_q``.
+            record_rejected: Whether the load lists the candidates that fail the cone tests, for later reruns.
         """
         if self.capacity == 0:
             return
         model = self.model
+        rerun = filter_q is not None
+        if not rerun:
+            self.rejected_count.zero_()
         wp.launch(
-            _load_self_contacts,
+            make_load_self_contacts_kernel(rerun),
             dim=self.capacity,
             inputs=[
                 rows.rigid_capacity,
@@ -692,6 +724,9 @@ class DeformableSelfContacts:
                 self.detector.vertex_colliding_triangles,
                 self.detector.edge_colliding_edges,
                 particle_q,
+                particle_q if filter_q is None else filter_q,
+                self.rejected_list if rerun or record_rejected else None,
+                self.rejected_count,
                 model.particle_q,
                 particle_qd,
                 model.particle_flags,

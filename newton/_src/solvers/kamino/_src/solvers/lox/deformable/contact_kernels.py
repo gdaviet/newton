@@ -45,9 +45,11 @@ from .contact_filter import (
 ###
 
 __all__ = [
+    "_activate_rechecked_rows",
     "_finish_particle_contacts",
     "_load_particle_attachments",
     "_load_particle_contacts",
+    "_predict_particle_positions",
     "_prune_particle_contact_exits",
     "mix_contact_material",
 ]
@@ -509,6 +511,8 @@ def _load_particle_contacts(
     contact_exits: _ContactExitLists,
     particle_q: wp.array[wp.vec3f],
     particle_qd: wp.array[wp.vec3f],
+    filter_q: wp.array[wp.vec3f],
+    filter_time_scale: wp.float32,
     particle_radius: wp.array[wp.float32],
     particle_flags: wp.array[wp.int32],
     newton_to_packed: wp.array[wp.int32],
@@ -666,6 +670,17 @@ def _load_particle_contacts(
 
     separation = feature.position - collider.position
     signed_distance = wp.dot(normal, separation)
+    # The cone tests read the particle positions of filter_q, and the collider point advanced by
+    # filter_time_scale time steps
+    filter_separation = separation
+    if filter_time_scale > 0.0:
+        for slot in range(3):
+            source_particle = source_particles[slot]
+            if source_particle >= 0:
+                filter_separation += source_coefficients[slot] * (
+                    filter_q[source_particle] - particle_q[source_particle]
+                )
+        filter_separation -= filter_time_scale * model_time_dt[feature.world] * collider.velocity
     mesh_rule = bool(False)
     inside = bool(False)
     distance = float(0.0)
@@ -676,14 +691,14 @@ def _load_particle_contacts(
         mesh_rule = mesh_feature >= 0 and shape_tri_offset[shape] >= 0
         # Analytic contacts encode the geometric SDF sign in the surface projection along the
         # detector normal. The row gap also includes thickness and does not determine containment.
-        inside = signed_distance < 0.0 and _is_analytic(shape_type[shape])
+        inside = wp.dot(normal, filter_separation) < 0.0 and _is_analytic(shape_type[shape])
         if (mesh_rule or inside) and has_soft_solids:
             two_sided = (
                 surface_contact_side(
                     source_particles,
                     source_coefficients,
                     -normal,
-                    particle_q,
+                    filter_q,
                     tri_indices,
                     edge_indices,
                     adjacency,
@@ -694,9 +709,9 @@ def _load_particle_contacts(
             mesh_rule = mesh_rule and two_sided
             inside = inside and two_sided
         if mesh_rule:
-            distance = wp.length(separation)
+            distance = wp.length(filter_separation)
             if distance > _NORMAL_EPSILON:
-                direction = separation / distance
+                direction = filter_separation / distance
                 inside = (mesh_feature & _MESH_FEATURE_INSIDE) != 0
             else:
                 # The detector provides the axis when the two points coincide.
@@ -706,7 +721,7 @@ def _load_particle_contacts(
                 source_particles,
                 source_coefficients,
                 -direction,
-                particle_q,
+                filter_q,
                 tri_indices,
                 edge_indices,
                 adjacency,
@@ -778,6 +793,115 @@ def _load_particle_contacts(
         )
     ):
         _insert_contact_exit(contact_exits, cid, source_particles, source_coefficients, rigid_feature, distance, inside)
+
+
+@wp.kernel
+def _predict_particle_positions(
+    # Inputs:
+    particle_q: wp.array[wp.vec3f],
+    particle_qd: wp.array[wp.vec3f],
+    newton_to_packed: wp.array[wp.int32],
+    packed_world: wp.array[wp.int32],
+    packed_velocity: wp.array[wp.vec3f],
+    model_time_dt: wp.array[wp.float32],
+    # Outputs:
+    predicted_q: wp.array[wp.vec3f],
+):
+    """Advance each particle by one time step at its projected velocity, or at its begin-step velocity
+    without a packed particle."""
+    particle = wp.tid()
+    packed = newton_to_packed[particle]
+    if packed < 0:
+        predicted_q[particle] = particle_q[particle]
+        return
+    predicted_q[particle] = particle_q[particle] + model_time_dt[packed_world[packed]] * packed_velocity[packed]
+
+
+@wp.kernel
+def _activate_rechecked_rows(
+    # Inputs:
+    candidate_status: wp.array[wp.int32],
+    candidate_world: wp.array[wp.int32],
+    candidate_particle: wp.array2d[wp.int32],
+    candidate_coefficient: wp.array2d[wp.float32],
+    candidate_body: wp.array[wp.int32],
+    candidate_shape: wp.array[wp.int32],
+    candidate_frame: wp.array[wp.mat33f],
+    candidate_body_jacobian: wp.array[mat36f],
+    candidate_gap: wp.array[wp.float32],
+    candidate_bias: wp.array[wp.vec3f],
+    candidate_friction: wp.array[wp.float32],
+    world_active: wp.array[wp.bool],
+    body_vector_index: wp.array[wp.int32],
+    particle_inverse_weight: wp.array[wp.float32],
+    # Outputs:
+    row_status: wp.array[wp.int32],
+    row_world: wp.array[wp.int32],
+    row_particle: wp.array2d[wp.int32],
+    row_coefficient: wp.array2d[wp.float32],
+    row_body: wp.array[wp.int32],
+    row_shape: wp.array[wp.int32],
+    row_frame: wp.array[wp.mat33f],
+    row_body_jacobian: wp.array[mat36f],
+    row_gap: wp.array[wp.float32],
+    row_bias: wp.array[wp.vec3f],
+    row_friction: wp.array[wp.float32],
+    row_reaction: wp.array[wp.vec3f],
+    world_row_count: wp.array[wp.int32],
+    body_incidence: wp.array2d[wp.int32],
+    particle_incidence: wp.array2d[wp.int32],
+    particle_weight_sum: wp.array2d[wp.float32],
+    momentum_trial: wp.array[wp.vec3f],
+    momentum_previous: wp.array[wp.vec3f],
+    activated: wp.array[wp.int32],
+):
+    """Activate the rows that pass the rerun cone tests, from a zero reaction, and count their incidences."""
+    row = wp.tid()
+    status = candidate_status[row]
+    if status == ParticleContactStatus.UNUSED:
+        return
+    # The reruns write the kept candidates only, so the consumed statuses are cleared
+    candidate_status[row] = ParticleContactStatus.UNUSED
+    if row_status[row] == ParticleContactStatus.ACTIVE or status != ParticleContactStatus.ACTIVE:
+        return
+    wid = candidate_world[row]
+    if not world_active[wid]:
+        return
+    bid = candidate_body[row]
+    if not _contact_has_dynamic_endpoint(
+        candidate_particle, candidate_coefficient, particle_inverse_weight, body_vector_index, row, bid
+    ):
+        return
+    row_world[row] = wid
+    for slot in range(4):
+        row_particle[row, slot] = candidate_particle[row, slot]
+        row_coefficient[row, slot] = candidate_coefficient[row, slot]
+    row_body[row] = bid
+    row_shape[row] = candidate_shape[row]
+    row_frame[row] = candidate_frame[row]
+    row_body_jacobian[row] = candidate_body_jacobian[row]
+    row_gap[row] = candidate_gap[row]
+    row_bias[row] = candidate_bias[row]
+    row_friction[row] = candidate_friction[row]
+    row_reaction[row] = wp.vec3f(0.0)
+    if momentum_trial:
+        momentum_trial[row] = wp.vec3f(0.0)
+        momentum_previous[row] = wp.vec3f(0.0)
+    row_status[row] = ParticleContactStatus.ACTIVE
+    activated[0] = 1
+    wp.atomic_add(world_row_count, wid, 1)
+    if bid >= 0:
+        wp.atomic_add(body_incidence, bid, 0, 1)
+    for slot in range(4):
+        pid = candidate_particle[row, slot]
+        unique = pid >= 0
+        for previous in range(slot):
+            unique = unique and candidate_particle[row, previous] != pid
+        if unique:
+            wp.atomic_add(particle_incidence, pid, 0, 1)
+        weight = wp.abs(candidate_coefficient[row, slot])
+        if pid >= 0 and weight > PARTICLE_COEFFICIENT_TOLERANCE:
+            wp.atomic_add(particle_weight_sum, pid, 0, weight)
 
 
 @wp.kernel

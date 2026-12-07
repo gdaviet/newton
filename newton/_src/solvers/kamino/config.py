@@ -1609,6 +1609,11 @@ class LOXSolverConfig:
     For analytic primitives, the signed geometric distance identifies contained cloth features.
     """
 
+    deformable_contact_recheck_interval: int = 0
+    """Splitting iterations between two reruns of the normal cone tests of the particle contact candidates at
+    the positions the projected particle velocities predict, which activate the rows that pass them; 0 tests
+    the begin-step positions only."""
+
     deformable_normal_cone_filtering_min_distance: float = 1.0e-4
     """Closest-point separation at or below which self-contacts bypass the normal-cone filter [m]."""
 
@@ -2004,6 +2009,7 @@ class LOXSolverConfig:
             ("deformable_self_contact_vertex_buffer_size", 1),
             ("deformable_self_contact_edge_buffer_size", 1),
             ("deformable_self_contact_topological_filter_threshold", 0),
+            ("deformable_contact_recheck_interval", 0),
         ):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < minimum:

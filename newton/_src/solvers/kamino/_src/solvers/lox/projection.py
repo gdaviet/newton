@@ -232,12 +232,32 @@ class ProjectionSchedule:
             particle_inverse_weight: Inverse weight ``w^-1`` of each packed particle, with deformable bodies.
             weight: Body weight ``W`` of each body, for the weighted step norms of the Nesterov acceleration.
         """
-        p = self.problem_data
         self._weights = self._prepare_weights(inverse_weight)
         self._particle_inverse_weight = particle_inverse_weight
+        self._prepared = (inverse_weight, world_failed, particle_inverse_weight)
+        self._prepare_rows(inverse_weight, world_failed, particle_inverse_weight)
+        if self.anderson is not None:
+            self.anderson.reset()
+        if self.nesterov is not None:
+            self.nesterov.set_weights(weight, particle_inverse_weight)
+            self.nesterov.reset()
+
+    def refresh(self) -> None:
+        """Color the particle contact rows activated during the solve and prepare the local blocks again,
+        keeping the colors of the other rows and the momentum of the projection."""
+        inverse_weight, world_failed, particle_inverse_weight = self._prepared
+        self._prepare_particle_responses(inverse_weight)
+        self._prepare_rows(inverse_weight, world_failed, particle_inverse_weight, recolor=False)
+
+    def _prepare_rows(self, inverse_weight, world_failed, particle_inverse_weight, recolor: bool = True) -> None:
+        p = self.problem_data
         coloring = self._data.coloring
         if self.coloring is not None:
-            self.coloring.build()
+            if recolor:
+                self.coloring.build()
+            else:
+                # The activated rows join the colors of the others
+                self.coloring.add_particle_rows()
             # The colored sweeps split each body over the rows of a color, the smoothing sweep over all its rows
             self._prepare_blocks(
                 inverse_weight,
@@ -281,11 +301,6 @@ class ProjectionSchedule:
         if self._particles:
             self._prepare_physical_particle_blocks(particle_inverse_weight)
             self._pack_particle_rows(particle_inverse_weight)
-        if self.anderson is not None:
-            self.anderson.reset()
-        if self.nesterov is not None:
-            self.nesterov.set_weights(weight, particle_inverse_weight)
-            self.nesterov.reset()
 
     def project(
         self,
@@ -440,17 +455,20 @@ class ProjectionSchedule:
             weights.iteration_count = self.iteration_count
             weights.proximal_iterations = self.contact_proximal_target_iterations
         if self._particles:
-            rows = p.particle_contact_rows
-            if rows.capacity > 0:
-                wp.launch(
-                    _prepare_particle_contact_responses,
-                    dim=rows.capacity,
-                    inputs=[rows.status, rows.body, rows.body_jacobian, inverse_weight],
-                    outputs=[rows.response],
-                    device=self.device,
-                )
-            weights.particle_contact_response = rows.response
+            self._prepare_particle_responses(inverse_weight)
+            weights.particle_contact_response = p.particle_contact_rows.response
         return weights
+
+    def _prepare_particle_responses(self, inverse_weight: wp.array[mat66f]) -> None:
+        rows = self.problem_data.particle_contact_rows
+        if rows.capacity > 0:
+            wp.launch(
+                _prepare_particle_contact_responses,
+                dim=rows.capacity,
+                inputs=[rows.status, rows.body, rows.body_jacobian, inverse_weight],
+                outputs=[rows.response],
+                device=self.device,
+            )
 
     def _prepare_blocks(self, inverse_weight, occupancy, box_color, contact_color, smoothing_occupancy, world_failed):
         """Prepare the twist responses, the split and smoothing local blocks, and the unsplit residual blocks.
