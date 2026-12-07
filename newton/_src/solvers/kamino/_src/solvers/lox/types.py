@@ -661,6 +661,8 @@ class ParticleContactRows:
         self.world_count = wp.zeros(num_worlds, dtype=wp.int32, device=device)
         """Number of active rows of each world."""
         self.world_residual_max = wp.zeros(num_worlds, dtype=wp.float32, device=device)
+        self.packed_data: wp.array | None = None
+        """Packed data of each active row for the colored sweeps, set by the projection schedule, or ``None``."""
         """Largest particle contact residual of each world."""
 
 

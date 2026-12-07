@@ -63,10 +63,12 @@ from .types import PARTICLE_ROW_BILATERAL, ParticleContactStatus
 ###
 
 __all__ = [
+    "ParticleRowData",
     "_apply_particle_delta",
     "_apply_twist_delta",
     "_compute_box_residuals",
     "_compute_particle_contact_residuals",
+    "_pack_particle_rows",
     "_prepare_box_blocks",
     "_prepare_contact_blocks",
     "_prepare_particle_contact_responses",
@@ -723,11 +725,9 @@ def _accumulate_particle_delta(
     particle_occupancy: wp.array2d[wp.int32],
     particle_delta: wp.array[wp.vec3f],
 ):
-    # A plain add suffices for a particle touched by a single row of this sweep.
-    if particle_occupancy[pid, color] == 1:
-        particle_delta[pid] += delta
-    else:
-        wp.atomic_add(particle_delta, pid, delta)
+    # The unused result makes this a reduction without a dependent load; a particle with a single row of
+    # this sweep adds to zero, so its correction stays exact
+    wp.atomic_add(particle_delta, pid, delta)
 
 
 @wp.func
@@ -1603,8 +1603,114 @@ def _apply_twist_delta(
     twist_delta[bid] = vec6f(0.0)
 
 
+@wp.struct
+class ParticleRowData:
+    """Data of one particle contact row that the colored sweeps read, packed for one coalesced load."""
+
+    frame: wp.mat33f
+    delassus: wp.mat33f
+    bias: wp.vec3f
+    friction: wp.float32
+    particle: wp.vec4i
+    coefficient: wp.vec4f
+    scatter: wp.vec4f
+    """Weighted coefficient ``w_i^-1 c_i`` of each particle, which scatters a world impulse to its velocity."""
+    world: wp.int32
+    body: wp.int32
+
+
+@wp.kernel
+def _pack_particle_rows(
+    # Inputs:
+    row_status: wp.array[wp.int32],
+    row_world: wp.array[wp.int32],
+    particle: wp.array2d[wp.int32],
+    coefficient: wp.array2d[wp.float32],
+    body: wp.array[wp.int32],
+    frame: wp.array[wp.mat33f],
+    bias: wp.array[wp.vec3f],
+    friction: wp.array[wp.float32],
+    delassus: wp.array[wp.mat33f],
+    particle_inverse_weight: wp.array[wp.float32],
+    # Outputs:
+    row_data: wp.array[ParticleRowData],
+):
+    row = wp.tid()
+    if row_status[row] != ParticleContactStatus.ACTIVE:
+        return
+    data = ParticleRowData()
+    data.frame = frame[row]
+    data.delassus = delassus[row]
+    data.bias = bias[row]
+    data.friction = friction[row]
+    data.world = row_world[row]
+    data.body = body[row]
+    ids = wp.vec4i(-1)
+    c = wp.vec4f(0.0)
+    w = wp.vec4f(0.0)
+    for slot in range(4):
+        pid = particle[row, slot]
+        ids[slot] = pid
+        if pid >= 0:
+            c[slot] = coefficient[row, slot]
+            w[slot] = particle_inverse_weight[pid] * coefficient[row, slot]
+    data.particle = ids
+    data.coefficient = c
+    data.scatter = w
+    row_data[row] = data
+
+
+@wp.func
+def _project_packed_particle_contact_row(
+    row: wp.int32,
+    color: wp.int32,
+    data: ParticleRowData,
+    body_jacobian: wp.array[mat36f],
+    reaction: wp.array[wp.vec3f],
+    weights: ProjectionWeights,
+    occupancy: wp.array2d[wp.int32],
+    projected_velocity: wp.array[wp.vec3f],
+    projected_twist: wp.array[vec6f],
+    particle_delta: wp.array[wp.vec3f],
+    twist_delta: wp.array[vec6f],
+):
+    """Project one particle contact row from its packed data, as :func:`_project_particle_contact_row`."""
+    frame_transpose = wp.transpose(data.frame)
+    velocity = data.bias
+    for slot in range(4):
+        pid = data.particle[slot]
+        if pid >= 0:
+            velocity += data.coefficient[slot] * (frame_transpose @ projected_velocity[pid])
+    if data.body >= 0:
+        velocity += body_jacobian[row] @ projected_twist[data.body]
+    reaction_old = reaction[row]
+    # An unloaded contact that is not approaching stays unloaded.
+    if _is_zero_vec3(reaction_old) and velocity[2] >= 0.0:
+        return
+    reaction_new = _project_contact_local(velocity, reaction_old, data.delassus, data.friction)
+    reaction[row] = reaction_new
+    delta = reaction_new - reaction_old
+    if _is_zero_vec3(delta):
+        return
+    world_delta = data.frame @ delta
+    for slot in range(4):
+        pid = data.particle[slot]
+        if pid >= 0:
+            wp.atomic_add(particle_delta, pid, data.scatter[slot] * world_delta)
+    if data.body >= 0:
+        body_correction = wp.transpose(weights.particle_contact_response[row]) @ delta
+        _accumulate_body_delta(data.body, color, body_correction, occupancy, twist_delta)
+
+
 @cache
-def make_sweep_kernel(spatial: bool, particles: bool = False, attachments: bool = False, rigid: bool = True):
+def make_sweep_kernel(
+    spatial: bool,
+    particles: bool = False,
+    attachments: bool = False,
+    rigid: bool = True,
+    packed: bool = False,
+    all_colors: bool = False,
+):
     """Build the sweep kernel, projecting contacts as spatial contacts with angular friction,
     projecting the particle contact rows of the deformable bodies, and solving their bilateral
     attachment rows."""
@@ -1666,6 +1772,7 @@ def make_sweep_kernel(spatial: bool, particles: bool = False, attachments: bool 
         particle_delassus: wp.array[wp.mat33f],
         particle_inverse_weight: wp.array[wp.float32],
         particle_occupancy: wp.array2d[wp.int32],
+        particle_row_data: wp.array[ParticleRowData],
         projected_velocity: wp.array[wp.vec3f],
         # Common:
         world_active: wp.array[wp.bool],
@@ -1781,13 +1888,38 @@ def make_sweep_kernel(spatial: bool, particles: bool = False, attachments: bool 
             begin = wp.int32(0)
             end = particle_row_world.shape[0]
             if particle_order:
-                begin = particle_color_offset[color]
-                end = begin + particle_color_count[color]
+                if wp.static(all_colors):
+                    # The color orders together list every active row once
+                    last = particle_color_offset.shape[0] - 1
+                    end = particle_color_offset[last] + particle_color_count[last]
+                else:
+                    begin = particle_color_offset[color]
+                    end = begin + particle_color_count[color]
             for ordered in range(begin + tid, end, worker_count):
                 row = ordered
                 if particle_order:
                     row = particle_order[ordered]
-                if particle_row_status[row] != ParticleContactStatus.ACTIVE:
+                if wp.static(packed):
+                    data = particle_row_data[row]
+                    if not world_active[data.world] or world_failed[data.world]:
+                        continue
+                    if not wp.static(attachments) or not is_bilateral_particle_row(data.friction):
+                        _project_packed_particle_contact_row(
+                            row,
+                            color,
+                            data,
+                            particle_body_jacobian,
+                            particle_reaction,
+                            weights,
+                            occupancy,
+                            projected_velocity,
+                            projected_twist,
+                            particle_delta,
+                            twist_delta,
+                        )
+                        continue
+                # The color orders list only active rows
+                if not particle_order and particle_row_status[row] != ParticleContactStatus.ACTIVE:
                     continue
                 wid = particle_row_world[row]
                 if not world_active[wid] or world_failed[wid]:

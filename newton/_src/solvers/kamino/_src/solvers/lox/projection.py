@@ -27,8 +27,10 @@ from .anderson import AndersonProjection
 from .coloring import RowColoring
 from .nesterov import NesterovAcceleration
 from .projection_kernels import (
+    ParticleRowData,
     _apply_particle_delta,
     _apply_twist_delta,
+    _pack_particle_rows,
     _prepare_box_blocks,
     _prepare_contact_blocks,
     _prepare_particle_contact_responses,
@@ -278,6 +280,7 @@ class ProjectionSchedule:
                 )
         if self._particles:
             self._prepare_physical_particle_blocks(particle_inverse_weight)
+            self._pack_particle_rows(particle_inverse_weight)
         if self.anderson is not None:
             self.anderson.reset()
         if self.nesterov is not None:
@@ -378,6 +381,33 @@ class ProjectionSchedule:
     ###
     # Internals
     ###
+
+    def _pack_particle_rows(self, particle_inverse_weight) -> None:
+        """Pack the data of the active particle contact rows that the colored sweeps read."""
+        rows = self.problem_data.particle_contact_rows
+        if self.coloring is None or rows.capacity == 0:
+            rows.packed_data = None
+            return
+        if rows.packed_data is None:
+            rows.packed_data = wp.empty(rows.capacity, dtype=ParticleRowData, device=self.device)
+        wp.launch(
+            _pack_particle_rows,
+            dim=rows.capacity,
+            inputs=[
+                rows.status,
+                rows.world,
+                rows.particle,
+                rows.coefficient,
+                rows.body,
+                rows.frame,
+                rows.bias,
+                rows.friction,
+                self._data.particle_delassus,
+                particle_inverse_weight,
+            ],
+            outputs=[rows.packed_data],
+            device=self.device,
+        )
 
     def _has_rows(self) -> bool:
         """Return whether any box, contact, or particle contact row can be active."""
@@ -719,7 +749,10 @@ class ProjectionSchedule:
         spatial = self._data.spatial_smoothing_blocks if smoothing else self._data.spatial_blocks
         particles = self._particles
         rows = p.particle_contact_rows
-        particle = self._data.coloring.particle if colored and particles else None
+        # The smoothing sweep visits the active particle rows through the color orders
+        all_colors = smoothing and self.coloring is not None
+        particle = self._data.coloring.particle if (colored or all_colors) and particles else None
+        packed = colored and particle is not None and rows.packed_data is not None
         if particles:
             particle_delassus = self._data.particle_smoothing_delassus if smoothing else self._data.particle_delassus
             particle_occupancy = self._data.coloring.particle_occupancy if colored else p.particle_incidence
@@ -729,6 +762,8 @@ class ProjectionSchedule:
                 particles,
                 particles and rows.attachment_capacity > 0,
                 p.box_rows.capacity + p.contact_rows.capacity > 0,
+                packed,
+                all_colors and particle is not None,
             ),
             dim=self._worker_count,
             inputs=[
@@ -784,6 +819,7 @@ class ProjectionSchedule:
                 particle_delassus if particles else None,
                 particle_inverse_weight,
                 particle_occupancy if particles else None,
+                rows.packed_data if packed else None,
                 projected_velocity,
                 world_active,
                 weights,

@@ -39,6 +39,7 @@ from .contact import (
     spatial_friction_scaling,
 )
 from .projection_kernels import (
+    ParticleRowData,
     is_active_row,
     is_bilateral_particle_row,
     particle_contact_velocity,
@@ -783,6 +784,52 @@ def particle_row_energy(
     return wp.vec3f(value, trial_value, wp.dot(current - previous, change))
 
 
+@wp.func
+def _packed_row_velocity(
+    data: ParticleRowData,
+    row: wp.int32,
+    body_jacobian: wp.array[mat36f],
+    velocity: wp.array[wp.vec3f],
+    twist: wp.array[vec6f],
+) -> wp.vec3f:
+    """Return the velocity of one packed particle row, as :func:`particle_contact_velocity` plus its bias."""
+    frame_transpose = wp.transpose(data.frame)
+    value = data.bias
+    for slot in range(4):
+        pid = data.particle[slot]
+        if pid >= 0:
+            value += data.coefficient[slot] * (frame_transpose @ velocity[pid])
+    if data.body >= 0:
+        value += body_jacobian[row] @ twist[data.body]
+    return value
+
+
+@wp.func
+def packed_particle_row_energy(
+    data: ParticleRowData,
+    row: wp.int32,
+    change: wp.vec3f,
+    de_saxce: wp.bool,
+    body_jacobian: wp.array[mat36f],
+    velocity: wp.array[wp.vec3f],
+    velocity_previous: wp.array[wp.vec3f],
+    velocity_trial: wp.array[wp.vec3f],
+    twist: wp.array[vec6f],
+    twist_previous: wp.array[vec6f],
+    twist_trial: wp.array[vec6f],
+) -> wp.vec3f:
+    """Return :func:`particle_row_energy` of one row from its packed data."""
+    current = _packed_row_velocity(data, row, body_jacobian, velocity, twist)
+    trial = _packed_row_velocity(data, row, body_jacobian, velocity_trial, twist_trial)
+    previous = _packed_row_velocity(data, row, body_jacobian, velocity_previous, twist_previous)
+    value = wp.dot(current, change)
+    trial_value = wp.dot(trial, change)
+    if de_saxce and change[2] != 0.0 and not is_bilateral_particle_row(data.friction):
+        value += de_saxce_shift(current, data.friction) * change[2]
+        trial_value += de_saxce_shift(trial, data.friction) * change[2]
+    return wp.vec3f(value, trial_value, wp.dot(current - previous, change))
+
+
 @wp.kernel
 def _accumulate_energy_slope(
     # Inputs:
@@ -834,6 +881,7 @@ def _accumulate_energy_slope(
     row_frame: wp.array[wp.mat33f],
     row_body_jacobian: wp.array[mat36f],
     row_friction: wp.array[wp.float32],
+    row_data: wp.array[ParticleRowData],
     projected_velocity: wp.array[wp.vec3f],
     velocity_previous: wp.array[wp.vec3f],
     velocity_trial: wp.array[wp.vec3f],
@@ -929,24 +977,39 @@ def _accumulate_energy_slope(
     row_change = row_current - row_previous[prow]
     if row_change == wp.vec3f(0.0):
         return
-    row_terms = particle_row_energy(
-        prow,
-        row_change,
-        row_bias[prow],
-        row_de_saxce,
-        row_friction[prow],
-        row_particle,
-        row_coefficient,
-        row_body,
-        row_frame,
-        row_body_jacobian,
-        projected_velocity,
-        velocity_previous,
-        velocity_trial,
-        projected_twist,
-        twist_previous,
-        twist_trial,
-    )
+    if row_data:
+        row_terms = packed_particle_row_energy(
+            row_data[prow],
+            prow,
+            row_change,
+            row_de_saxce,
+            row_body_jacobian,
+            projected_velocity,
+            velocity_previous,
+            velocity_trial,
+            projected_twist,
+            twist_previous,
+            twist_trial,
+        )
+    else:
+        row_terms = particle_row_energy(
+            prow,
+            row_change,
+            row_bias[prow],
+            row_de_saxce,
+            row_friction[prow],
+            row_particle,
+            row_coefficient,
+            row_body,
+            row_frame,
+            row_body_jacobian,
+            projected_velocity,
+            velocity_previous,
+            velocity_trial,
+            projected_twist,
+            twist_previous,
+            twist_trial,
+        )
     # The compliance C of a bilateral row adds C lambda . d to the slopes and C d . d to the curvature
     if row_compliance:
         row_c = row_compliance[prow]
@@ -1721,6 +1784,7 @@ class NesterovAcceleration:
                 rows.frame if has_rows else None,
                 rows.body_jacobian if has_rows else None,
                 rows.friction if has_rows else None,
+                rows.packed_data if has_rows else None,
                 projected_velocity if particles else None,
                 self._data.velocity_previous if particles else None,
                 self._data.velocity_trial if particles else None,
