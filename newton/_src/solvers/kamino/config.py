@@ -1527,6 +1527,17 @@ class LOXSolverConfig:
     every deformable component with conjugate residuals.
     """
 
+    rigid_linear_solver: Literal["auto", "llt", "ldl", "cudss"] = "auto"
+    """Factorization of the joint-connected components of several rigid bodies.
+
+    ``"llt"`` takes the RCM-ordered tile Cholesky factorization, which suits chains, closed loops and
+    robots. ``"ldl"`` takes the block-sparse LDL^T in RCM order with one launch per elimination level,
+    which suits large branching articulations. ``"auto"`` picks one of the two from the body graph at
+    construction. ``"cudss"`` takes the cuDSS sparse direct solver on CUDA; it requires the
+    ``nvidia-cudss`` and ``nvmath-python`` packages and :attr:`fixed_iterations` or disabled
+    :attr:`use_graph_conditionals`.
+    """
+
     deformable_linear_solver: Literal["cr", "cudss", "cudss_then_cr"] = "cr"
     """Linear solver of the deformable candidate solves.
 
@@ -1989,6 +2000,14 @@ class LOXSolverConfig:
         ):
             raise ValueError(
                 f"Invalid inertial_warmstart_fraction: {self.inertial_warmstart_fraction}. Must be in range [0, 1]."
+            )
+        if self.rigid_linear_solver not in ("auto", "llt", "ldl", "cudss"):
+            raise ValueError(
+                f"Invalid rigid_linear_solver: {self.rigid_linear_solver!r}. Must be 'auto', 'llt', 'ldl', or 'cudss'."
+            )
+        if self.rigid_linear_solver == "cudss" and self.use_graph_conditionals and not self.fixed_iterations:
+            raise ValueError(
+                "rigid_linear_solver='cudss' requires fixed_iterations=True or use_graph_conditionals=False."
             )
         if self.deformable_linear_solver not in ("cr", "cudss", "cudss_then_cr"):
             raise ValueError(

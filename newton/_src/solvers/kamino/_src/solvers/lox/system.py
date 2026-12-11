@@ -16,8 +16,11 @@ import warp as wp
 
 from ...core.types import vec6f
 from ...linalg import DenseLinearOperatorData, DenseSquareMultiLinearInfo, prefix_offsets, segment_local_indices
+from .ldl import LDLLevelSolver, rigid_factor_statistics
 from .llt import LLTBlockedRCMTraversalSolver
+from .rigid_cudss import RigidCuDSS
 from .system_kernels import (
+    SparseBodyBlocks,
     _assemble_body_inertial_systems,
     _assemble_joint_rows,
     _assemble_rod_geometric_stiffness,
@@ -75,6 +78,7 @@ class LOXSystem:
         body_components: Sequence[Sequence[int]],
         body_edges: Sequence[tuple[int, int]],
         device: wp.DeviceLike,
+        rigid_linear_solver: str = "auto",
     ):
         self.device = wp.get_device(device)
         self.body_world = body_world
@@ -126,22 +130,59 @@ class LOXSystem:
         self.body_local_host = tuple(body_local.tolist())
         self.body_vector_index_host = tuple(body_vector_index.tolist())
 
+        # The first body of each edge between two dynamic bodies clears the off-diagonal blocks of the edge
+        # before an assembly, see :func:`.system_kernels._assemble_body_inertial_systems`
+        dynamic_edges = edges[np.all(body_block[edges] >= 0, axis=1) & (edges[:, 0] != edges[:, 1])]
+
+        # Batches that fill the device take small tiles, which skip most of the zero
+        # blocks of a tree-like body graph, and one warp per world, which matches the
+        # work of a single-RHS tile solve. Smaller batches take wide tiles, wide thread
+        # blocks and panel-parallel factorization, which halve the sequential tile
+        # steps of each block.
+        wide_tiles = (
+            self.device.is_cuda and self.num_sparse_blocks < _WIDE_TILE_MAX_BLOCKS_PER_SM * self.device.sm_count
+        )
+        self.linear_solver_kind: str | None = None
+        """Factorization of the multi-body blocks: ``"llt"``, ``"ldl"`` or ``"cudss"``, or ``None`` without them."""
+        block_edges: list[list[tuple[int, int]]] = []
+        if self.num_sparse_blocks > 0:
+            block_edges = self._local_block_edges(dynamic_edges, body_block, body_local)
+            self.linear_solver_kind = self._select_linear_solver(
+                rigid_linear_solver, block_body_counts, block_edges, 32 if wide_tiles else 16
+            )
+        self.uses_sparse_blocks = self.linear_solver_kind in ("ldl", "cudss")
+        """Whether :attr:`sparse_blocks` holds the multi-body blocks, rather than the dense
+        :attr:`LOXSystemData.matrix`."""
+
         info = DenseSquareMultiLinearInfo()
         info.finalize(dimensions=storage_dimensions, dtype=wp.float32, itype=wp.int32, device=self.device)
         if active_dimensions != storage_dimensions:
             info.dim = wp.array(active_dimensions, dtype=wp.int32, device=self.device)
-        self._data = LOXSystemData(body_block, body_local, body_vector_index, info, self.num_sparse_blocks, self.device)
+        self._data = LOXSystemData(
+            body_block,
+            body_local,
+            body_vector_index,
+            info,
+            self.num_sparse_blocks,
+            self.device,
+            dense_multi_body_blocks=not self.uses_sparse_blocks,
+        )
 
-        # The first body of each edge between two dynamic bodies clears the off-diagonal blocks of the edge
-        # before an assembly, see :func:`.system_kernels._assemble_body_inertial_systems`
-        dynamic_edges = edges[np.all(body_block[edges] >= 0, axis=1) & (edges[:, 0] != edges[:, 1])]
         body_edge_offset = prefix_offsets(np.bincount(dynamic_edges[:, 0], minlength=self.num_bodies))
         self._body_edge_offset = wp.array(body_edge_offset, dtype=wp.int32, device=self.device)
         self._body_edge_neighbor = wp.array(
             dynamic_edges[:, 1] if dynamic_edges.size else [0], dtype=wp.int32, device=self.device
         )
-        self.linear_solver: LLTBlockedRCMTraversalSolver | None = None
-        """Sparse LLT of the multi-body blocks, or ``None`` when every block holds a single body."""
+        self.linear_solver: LLTBlockedRCMTraversalSolver | LDLLevelSolver | RigidCuDSS | None = None
+        """Sparse factorization of the multi-body blocks, or ``None`` when every block holds a single body."""
+        self.sparse_blocks = SparseBodyBlocks()
+        """Block-sparse storage of the multi-body blocks with :attr:`uses_sparse_blocks`, or empty arrays."""
+        empty = wp.empty(0, dtype=wp.int32, device=self.device)
+        self.sparse_blocks.values = wp.empty(0, dtype=wp.float32, device=self.device)
+        self.sparse_blocks.body_slot = empty
+        self.sparse_blocks.pair_offset = empty
+        self.sparse_blocks.pair_neighbor = empty
+        self.sparse_blocks.pair_code = empty
         if self.num_sparse_blocks > 0:
             # The vector total of the sparse prefix covers the packed vectors of every block.
             sparse_info = DenseSquareMultiLinearInfo()
@@ -154,30 +195,28 @@ class LOXSystem:
             if active_dimensions != storage_dimensions:
                 sparse_info.dim = wp.array(active_dimensions, dtype=wp.int32, device=self.device)
             sparse_info.total_vec_size = info.total_vec_size
-            # Batches that fill the device take small tiles, which skip most of the zero
-            # blocks of a tree-like body graph, and one warp per world, which matches the
-            # work of a single-RHS tile solve. Smaller batches take wide tiles, wide thread
-            # blocks and panel-parallel factorization, which halve the sequential tile
-            # steps of each block.
-            wide_tiles = (
-                self.device.is_cuda and self.num_sparse_blocks < _WIDE_TILE_MAX_BLOCKS_PER_SM * self.device.sm_count
-            )
-            self.linear_solver = LLTBlockedRCMTraversalSolver(
-                operator=DenseLinearOperatorData(info=sparse_info, mat=self._data.matrix),
-                block_size=32 if wide_tiles else 16,
-                solve_block_dim=256 if wide_tiles else 32,
-                parallel_factorization=wide_tiles,
-                reuse_permutation=True,
-                dtype=wp.float32,
-                device=self.device,
-            )
-            # The body blocks of the joints bound the entries that the assembly writes
-            pair_block, pair_row, pair_col = self._structural_pairs(edges, body_block, body_local)
-            self.linear_solver.configure_sparse_assembly(
-                wp.array(pair_block, dtype=wp.int32, device=self.device),
-                wp.array(pair_row, dtype=wp.int32, device=self.device),
-                wp.array(pair_col, dtype=wp.int32, device=self.device),
-            )
+            operator = DenseLinearOperatorData(info=sparse_info, mat=self._data.matrix)
+            if self.linear_solver_kind == "llt":
+                self.linear_solver = LLTBlockedRCMTraversalSolver(
+                    operator=operator,
+                    block_size=32 if wide_tiles else 16,
+                    solve_block_dim=256 if wide_tiles else 32,
+                    parallel_factorization=wide_tiles,
+                    reuse_permutation=True,
+                    dtype=wp.float32,
+                    device=self.device,
+                )
+                # The body blocks of the joints bound the entries that the assembly writes
+                pair_block, pair_row, pair_col = self._structural_pairs(edges, body_block, body_local)
+                self.linear_solver.configure_sparse_assembly(
+                    wp.array(pair_block, dtype=wp.int32, device=self.device),
+                    wp.array(pair_row, dtype=wp.int32, device=self.device),
+                    wp.array(pair_col, dtype=wp.int32, device=self.device),
+                )
+            else:
+                self._configure_sparse_blocks(
+                    operator, block_edges, dynamic_edges, body_block, body_local, body_vector_index
+                )
         self._matrix = self._data.matrix
         self._inverse_permutation: wp.array[wp.int32] | None = None
 
@@ -272,7 +311,7 @@ class LOXSystem:
                 time_step,
                 self._inverse_permutation,
             ],
-            outputs=[self._matrix, self._data.single_body_matrix, self._data.right_hand_side],
+            outputs=[self._matrix, self._data.single_body_matrix, self.sparse_blocks, self._data.right_hand_side],
             device=self.device,
         )
 
@@ -360,6 +399,7 @@ class LOXSystem:
                 structural_rows.body_impulse,
                 self._matrix,
                 self._data.single_body_matrix,
+                self.sparse_blocks,
                 self._data.right_hand_side,
             ],
             device=self.device,
@@ -436,7 +476,7 @@ class LOXSystem:
                 dynamic_rows.free_velocity,
                 self._inverse_permutation,
             ],
-            outputs=[self._matrix, self._data.single_body_matrix],
+            outputs=[self._matrix, self._data.single_body_matrix, self.sparse_blocks],
             device=self.device,
         )
 
@@ -456,7 +496,9 @@ class LOXSystem:
                 outputs=[self._data.single_body_inverse],
                 device=self.device,
             )
-        if self.linear_solver is not None:
+        if self.uses_sparse_blocks:
+            self.linear_solver.factorize_sparse()
+        elif self.linear_solver is not None:
             self.linear_solver.compute(self._data.matrix)
 
     def assemble_and_factorize(self, assemble: Callable[[], None]) -> None:
@@ -468,6 +510,10 @@ class LOXSystem:
         """
         if self.linear_solver is None:
             assemble()
+            return
+        if self.uses_sparse_blocks:
+            assemble()
+            self.linear_solver.factorize_sparse()
             return
 
         def assemble_into(matrix: wp.array2d[wp.float32], inverse_permutation: wp.array[wp.int32] | None) -> None:
@@ -564,6 +610,108 @@ class LOXSystem:
     ###
     # Internals
     ###
+
+    def _configure_sparse_blocks(
+        self,
+        operator: DenseLinearOperatorData,
+        block_edges: Sequence[Sequence[tuple[int, int]]],
+        dynamic_edges: np.ndarray,
+        body_block: np.ndarray,
+        body_local: np.ndarray,
+        body_vector_index: np.ndarray,
+    ) -> None:
+        """Number the slots of :attr:`sparse_blocks` and create the factorization that reads them.
+
+        The LDL stores the blocks in its own pivot order and numbers the slots, which its entry offsets
+        report. cuDSS takes the diagonal slots in body order, then the edge slots, each storing the block
+        below the diagonal of the packed system.
+        """
+        sparse_bodies = np.flatnonzero((body_block >= 0) & (body_block < self.num_sparse_blocks))
+        body_a = dynamic_edges[:, 0]
+        body_b = dynamic_edges[:, 1]
+        if self.linear_solver_kind == "ldl":
+            solver = LDLLevelSolver(
+                operator, self.block_body_counts[: self.num_sparse_blocks], block_edges, self.device
+            )
+            body_rows = 6 * body_local[sparse_bodies]
+            diagonal_slot = solver.entry_offsets(body_block[sparse_bodies], body_rows, body_rows) // 36
+            edge_block = body_block[body_a]
+            rows_a = 6 * body_local[body_a]
+            cols_b = 6 * body_local[body_b]
+            first = solver.entry_offsets(edge_block, rows_a, cols_b)
+            second = solver.entry_offsets(edge_block, rows_a, cols_b + 1)
+            edge_slot = first // 36
+            # Consecutive columns of body B are consecutive entries when the slot stores A[a, b]
+            stored_rows = np.where(second - first == 1, body_a, body_b)
+            values = solver.values.flatten()
+        else:
+            diagonal_slot = np.arange(sparse_bodies.size, dtype=np.int32)
+            edge_slot = sparse_bodies.size + np.arange(body_a.size, dtype=np.int32)
+            stored_rows = np.where(body_vector_index[body_a] > body_vector_index[body_b], body_a, body_b)
+            stored_cols = np.where(stored_rows == body_a, body_b, body_a)
+            values = wp.zeros(36 * (sparse_bodies.size + body_a.size), dtype=wp.float32, device=self.device)
+            solver = RigidCuDSS(
+                values,
+                dimension=int(sum(6 * count for count in self.block_body_counts[: self.num_sparse_blocks])),
+                slot_rows=np.concatenate((body_vector_index[sparse_bodies], body_vector_index[stored_rows])),
+                slot_cols=np.concatenate((body_vector_index[sparse_bodies], body_vector_index[stored_cols])),
+                device=self.device,
+            )
+        self.linear_solver = solver
+
+        body_slot = np.full(self.num_bodies, -1, dtype=np.int32)
+        body_slot[sparse_bodies] = diagonal_slot
+        # Each edge appears from both of its bodies; the code of an entry flags a slot that stores A[body, neighbor]
+        pair_body = np.concatenate((body_a, body_b))
+        pair_neighbor = np.concatenate((body_b, body_a))
+        pair_slot = np.concatenate((edge_slot, edge_slot)).astype(np.int64)
+        pair_transposed = np.concatenate((stored_rows, stored_rows)) != pair_neighbor
+        order = np.argsort(pair_body, kind="stable")
+        pair_offset = prefix_offsets(np.bincount(pair_body, minlength=self.num_bodies))
+        pair_code = 2 * pair_slot[order] + pair_transposed[order]
+
+        def ints(source: np.ndarray) -> wp.array[wp.int32]:
+            return wp.array(np.asarray(source, dtype=np.int32), dtype=wp.int32, device=self.device)
+
+        self.sparse_blocks.values = values
+        self.sparse_blocks.body_slot = ints(body_slot)
+        self.sparse_blocks.pair_offset = ints(pair_offset)
+        self.sparse_blocks.pair_neighbor = ints(pair_neighbor[order])
+        self.sparse_blocks.pair_code = ints(pair_code)
+
+    def _local_block_edges(
+        self, dynamic_edges: np.ndarray, body_block: np.ndarray, body_local: np.ndarray
+    ) -> list[list[tuple[int, int]]]:
+        """Return the body edges of each multi-body block, as pairs of local body indices."""
+        block_edges: list[list[tuple[int, int]]] = [[] for _ in range(self.num_sparse_blocks)]
+        for body_a, body_b in dynamic_edges:
+            block = body_block[body_a]
+            if block < self.num_sparse_blocks:
+                block_edges[block].append((int(body_local[body_a]), int(body_local[body_b])))
+        return block_edges
+
+    def _select_linear_solver(
+        self,
+        requested: str,
+        block_body_counts: np.ndarray,
+        block_edges: Sequence[Sequence[tuple[int, int]]],
+        tile_size: int,
+    ) -> str:
+        """Return the factorization of the multi-body blocks for the ``requested`` one.
+
+        ``"auto"`` takes the LDL when it factorizes and solves the block of the largest LLT tile work
+        faster, see :class:`.ldl.RigidFactorStatistics`, and the tile LLT otherwise. Blocks of one
+        body pattern share their statistics.
+        """
+        if requested != "auto":
+            return requested
+        statistics = {}
+        for count, edges in zip(block_body_counts[: self.num_sparse_blocks], block_edges, strict=True):
+            key = (int(count), tuple(sorted(edges)))
+            if key not in statistics:
+                statistics[key] = rigid_factor_statistics(int(count), edges, tile_size)
+        dominant = max(statistics.values(), key=lambda value: float("inf") if value.llt_tiles < 0 else value.llt_tiles)
+        return "ldl" if dominant.prefers_ldl else "llt"
 
     def _structural_pairs(
         self,

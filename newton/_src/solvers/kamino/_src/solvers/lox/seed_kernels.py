@@ -18,7 +18,7 @@ in a fixed order, so the seed is deterministic and identical blocks receive iden
 import warp as wp
 
 from ...core.types import vec6f
-from .system_kernels import block_matrix
+from .system_kernels import SparseBodyBlocks, block_matrix
 
 ###
 # Module interface
@@ -33,6 +33,7 @@ __all__ = [
     "_bidiagonal_step",
     "_estimate_block_scales",
     "_exclude_inertia_free_dofs",
+    "_exclude_sparse_inertia_free_dofs",
     "_fill_random_vector",
     "_normalize_force",
     "_start_bidiagonalization",
@@ -317,6 +318,7 @@ def _exclude_inertia_free_dofs(
     # Inputs:
     dim: wp.array[wp.int32],
     vio: wp.array[wp.int32],
+    sparse_multi_body_blocks: wp.bool,
     # Outputs:
     matrix: wp.array2d[wp.float32],
     single_body_matrix: wp.array2d[wp.float32],
@@ -326,10 +328,11 @@ def _exclude_inertia_free_dofs(
 
     A zero diagonal entry of the positive semi-definite smooth matrix makes its whole row and column
     zero, so the DOF is an exact null direction, which the pseudo-inverse of the matrix leaves out.
+    With ``sparse_multi_body_blocks``, :func:`_exclude_sparse_inertia_free_dofs` treats the multi-body blocks.
     """
     block, i = wp.tid()
     n = dim[block]
-    if i >= n:
+    if i >= n or (sparse_multi_body_blocks and block < matrix.shape[0]):
         return
     diagonal = i * n + i
     entries = block_matrix(matrix, single_body_matrix, block)
@@ -337,6 +340,26 @@ def _exclude_inertia_free_dofs(
     if excluded != 0:
         entries[diagonal] = 1.0
     dof_excluded[vio[block] + i] = excluded
+
+
+@wp.kernel
+def _exclude_sparse_inertia_free_dofs(
+    # Inputs:
+    body_vector_index: wp.array[wp.int32],
+    # Outputs:
+    sparse: SparseBodyBlocks,
+    dof_excluded: wp.array[wp.int32],
+):
+    """Give each DOF without inertia of the block-sparse storage a unit pivot, see :func:`_exclude_inertia_free_dofs`."""
+    bid, axis = wp.tid()
+    slot = sparse.body_slot[bid]
+    if slot < 0:
+        return
+    diagonal = 36 * slot + 7 * axis
+    excluded = wp.where(sparse.values[diagonal] == 0.0, 1, 0)
+    if excluded != 0:
+        sparse.values[diagonal] = 1.0
+    dof_excluded[body_vector_index[bid] + axis] = excluded
 
 
 @wp.kernel

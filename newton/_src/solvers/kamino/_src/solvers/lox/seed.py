@@ -26,6 +26,7 @@ from .seed_kernels import (
     _bidiagonal_step,
     _estimate_block_scales,
     _exclude_inertia_free_dofs,
+    _exclude_sparse_inertia_free_dofs,
     _fill_random_vector,
     _normalize_force,
     _start_bidiagonalization,
@@ -272,10 +273,18 @@ def estimate_joint_penalty_scale(
     wp.launch(
         _exclude_inertia_free_dofs,
         dim=(num_blocks, 6 * max(system.block_body_counts)),
-        inputs=[info.dim, info.vio],
+        inputs=[info.dim, info.vio, system.uses_sparse_blocks],
         outputs=[system_data.matrix, system_data.single_body_matrix, dof_excluded],
         device=device,
     )
+    if system.uses_sparse_blocks:
+        wp.launch(
+            _exclude_sparse_inertia_free_dofs,
+            dim=(system.num_bodies, 6),
+            inputs=[system_data.body_vector_index],
+            outputs=[system.sparse_blocks, dof_excluded],
+            device=device,
+        )
     system.factorize()
 
     # Start from S v of a pseudo-random v, which lies in the range of S

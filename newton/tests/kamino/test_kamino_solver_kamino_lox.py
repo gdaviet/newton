@@ -15,6 +15,7 @@ from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.integrators.euler import _integrate_semi_implicit_euler_inplace
 from newton._src.solvers.kamino._src.integrators.moreau import _integrate_moreau_jean_second_inplace
 from newton._src.solvers.kamino._src.solver_kamino_impl import SolverKaminoImpl
+from newton._src.solvers.kamino._src.solvers.lox.ldl import rigid_factor_statistics
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
 from newton.tests.kamino import setup_test_output, setup_tests, test_context
 from newton.tests.kamino.utils.make import NewtonContactDetector
@@ -277,6 +278,45 @@ def _build_driven_chain_model(*, world_count: int, device: wp.DeviceLike = None)
         )
         fixed = builder.add_joint_fixed(parent=parent, child=child, parent_xform=offset)
         builder.add_articulation([root, fixed])
+        builder.end_world()
+    return builder.finalize(device=device)
+
+
+def _build_branching_tree_model(*, depth: int, world_count: int, device: wp.DeviceLike = None) -> newton.Model:
+    """Build worlds of a binary tree of hinged links, rooted at the world, that swings under gravity."""
+    builder = newton.ModelBuilder()
+    SolverKamino.register_custom_attributes(builder)
+    inertia = wp.mat33f(0.01, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.01)
+    for _ in range(world_count):
+        builder.begin_world()
+        joints = []
+        frontier = [(-1, np.zeros(3))]
+        for level in range(depth):
+            next_frontier = []
+            for parent, origin in frontier:
+                for side in (-1.0, 1.0) if parent >= 0 else (0.0,):
+                    offset = np.array([0.2 * side, 0.1, -0.2])
+                    position = origin + offset
+                    body = builder.add_link(
+                        xform=wp.transformf(wp.vec3f(*position), wp.quat_identity(dtype=wp.float32)),
+                        mass=1.0,
+                        inertia=inertia,
+                        lock_inertia=True,
+                    )
+                    parent_offset = offset if parent >= 0 else position
+                    joints.append(
+                        builder.add_joint_revolute(
+                            parent=parent,
+                            child=body,
+                            parent_xform=wp.transformf(wp.vec3f(*parent_offset), wp.quat_identity(dtype=wp.float32)),
+                            axis=newton.Axis.X if level % 2 else newton.Axis.Y,
+                            target_ke=20.0,
+                            actuator_mode=newton.JointTargetMode.POSITION,
+                        )
+                    )
+                    next_frontier.append((body, position))
+            frontier = next_frontier
+        builder.add_articulation(joints)
         builder.end_world()
     return builder.finalize(device=device)
 
@@ -778,6 +818,57 @@ class TestSolverKaminoLOXJoints(_LOXTestCase):
             wp.capture_launch(capture.graph)
         np.testing.assert_array_equal(solver.status.numpy()["failed"], [0, 0])
         np.testing.assert_allclose(seed.numpy(), fresh_seed, rtol=1.0e-4)
+
+    def test_rigid_linear_solvers_agree_on_branching_tree(self):
+        """Step a branching articulation alike with the tile LLT, the level LDL and, when available, cuDSS.
+
+        The LDL and cuDSS read the block-sparse storage, so this also checks its assembly against the dense one.
+        """
+        time_step = 0.01
+        model = _build_branching_tree_model(depth=4, world_count=2, device=self.default_device)
+        kinds = ["llt", "ldl"]
+        if self.default_device.is_cuda:
+            try:
+                import nvmath.bindings.cudss  # noqa: F401, PLC0415
+
+                kinds.append("cudss")
+            except ImportError:
+                pass
+        poses = {}
+        for kind in kinds:
+            config = self.make_config()
+            config.lox.rigid_linear_solver = kind
+            config.lox.fixed_iterations = True
+            solver = SolverKamino(model, config=config)
+            system = solver._solver_kamino.solver_fd._problem.system
+            self.assertEqual(system.linear_solver_kind, kind)
+            # The LDL and cuDSS assemble into the block-sparse storage, without dense matrices
+            self.assertEqual(system.uses_sparse_blocks, kind != "llt")
+            if kind != "llt":
+                self.assertEqual(system.data.matrix.size, system.num_sparse_blocks)
+            state_previous, state_next, control = model.state(), model.state(), model.control()
+            for _ in range(20):
+                solver.step(state_previous, state_next, control, contacts=None, dt=time_step)
+                state_previous, state_next = state_next, state_previous
+            poses[kind] = state_previous.body_q.numpy()
+        initial = model.body_q.numpy()
+        self.assertGreater(float(np.abs(poses["llt"][:, :3] - initial[:, :3]).max()), 1.0e-3)
+        for kind in kinds[1:]:
+            with self.subTest(kind=kind):
+                np.testing.assert_allclose(poses[kind], poses["llt"], atol=1.0e-4)
+
+    def test_rigid_linear_solver_selection_follows_body_graph(self):
+        """Pick the level LDL for a large branching tree and the tile LLT for a chain and a small tree."""
+
+        def binary_tree(count):
+            return [((child - 1) // 2, child) for child in range(1, count)]
+
+        def chain(count):
+            return [(body, body + 1) for body in range(count - 1)]
+
+        self.assertTrue(rigid_factor_statistics(255, binary_tree(255), 32).prefers_ldl)
+        self.assertFalse(rigid_factor_statistics(31, binary_tree(31), 32).prefers_ldl)
+        self.assertFalse(rigid_factor_statistics(256, chain(256), 32).prefers_ldl)
 
     def test_massless_link_needs_inertia_on_its_free_joint_dof(self):
         """Reject singular links on joint DOFs without armature, and step a massless link once its DOF has armature."""

@@ -324,6 +324,7 @@ class LOXSolver:
             contact_spatial_friction=config.contact_spatial_friction,
             contact_shape_flags=contact_shape_flags,
             deformables=self._deformables,
+            rigid_linear_solver=config.rigid_linear_solver,
         )
         self._problem.prepare_patch_schur()
         self._data = LOXData(

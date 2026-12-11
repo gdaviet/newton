@@ -206,6 +206,7 @@ class LOXProblem:
         contact_spatial_friction: bool = False,
         contact_shape_flags: wp.array[wp.int32] | None = None,
         deformables: "DeformableProblem | None" = None,
+        rigid_linear_solver: str = "auto",
     ):
         self.model = model
         self.kamino_data = data
@@ -216,6 +217,7 @@ class LOXProblem:
         self.device = wp.get_device(model.device)
         self.num_worlds = model.info.num_worlds
         self.eliminate_fixed_world_islands = eliminate_fixed_world_islands
+        self.rigid_linear_solver = rigid_linear_solver
         self.selective_weights = selective_weights
         self.rotation_correction = rotation_correction
         self.joint_proximal_relaxation = joint_proximal_relaxation
@@ -288,6 +290,7 @@ class LOXProblem:
             model.bodies.wid,
             body_components=body_components,
             body_edges=body_edges,
+            rigid_linear_solver=self.rigid_linear_solver,
             device=self.device,
         )
 
@@ -724,6 +727,7 @@ class LOXProblem:
                 system.inverse_permutation,
                 system.matrix,
                 system.single_body_matrix,
+                system.sparse_blocks,
                 self._incidence_offset,
                 self._incidence_kind,
                 self._incidence_row,
@@ -744,6 +748,7 @@ class LOXProblem:
                 system.inverse_permutation,
                 system.matrix,
                 system.single_body_matrix,
+                system.sparse_blocks,
                 self._data.body_weight_enabled,
                 self._diagonal_block,
                 self._diagonal_lower,
@@ -780,6 +785,7 @@ class LOXProblem:
             outputs=[
                 system.matrix,
                 system.single_body_matrix,
+                system.sparse_blocks,
                 data.weight,
                 data.inverse_weight,
                 data.single_body_inverse,

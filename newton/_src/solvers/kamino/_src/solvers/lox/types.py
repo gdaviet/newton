@@ -1130,6 +1130,8 @@ class LOXSystemData:
         info: Dense layout of the factor blocks.
         num_multi_body_blocks: Number of leading factor blocks of several bodies.
         device: Device of the arrays.
+        dense_multi_body_blocks: Whether :attr:`matrix` holds the dense multi-body blocks, or the
+            block-sparse storage of the system holds them.
     """
 
     def __init__(
@@ -1140,6 +1142,7 @@ class LOXSystemData:
         info: DenseSquareMultiLinearInfo,
         num_multi_body_blocks: int,
         device: wp.DeviceLike,
+        dense_multi_body_blocks: bool = True,
     ):
         num_bodies = len(body_block)
         self.body_block = to_warp_int32_array(body_block, device)
@@ -1150,13 +1153,18 @@ class LOXSystemData:
         """First entry of each body in the packed system vectors, or ``-1``."""
         self.info = info
         """Dense layout of the factor blocks."""
-        multi_body_sizes = [dimension * dimension for dimension in info.dimensions[:num_multi_body_blocks]]
-        matrix_shape = dense_matrix_layout(multi_body_sizes)
-        validate_dense_matrix_shape(matrix_shape, wp.float32)
+        if dense_multi_body_blocks or num_multi_body_blocks == 0:
+            multi_body_sizes = [dimension * dimension for dimension in info.dimensions[:num_multi_body_blocks]]
+            matrix_shape = dense_matrix_layout(multi_body_sizes)
+            validate_dense_matrix_shape(matrix_shape, wp.float32)
+        else:
+            # The block-sparse storage of :class:`.system_kernels.SparseBodyBlocks` holds the multi-body blocks
+            matrix_shape = (num_multi_body_blocks, 1)
         self.matrix = wp.zeros(matrix_shape, dtype=wp.float32, device=device)
         """Dense matrix of each multi-body factor block: the smooth matrix ``A`` once assembled, then
         ``A + alpha W`` once the consensus fraction ``alpha`` of the splitting weights is added. Captured
-        steps assemble into the matrix of the factorization, in its row order."""
+        steps assemble into the matrix of the factorization, in its row order. With the block-sparse
+        storage, one placeholder entry per multi-body block."""
         self.single_body_matrix = wp.zeros(
             (info.num_blocks - num_multi_body_blocks, 36), dtype=wp.float32, device=device
         )

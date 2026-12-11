@@ -26,6 +26,7 @@ from ...core.types import mat36f, mat66f, vec6f, vec6i
 
 __all__ = [
     "ProjectionWeights",
+    "SparseBodyBlocks",
     "_assemble_body_inertial_systems",
     "_assemble_joint_rows",
     "_assemble_rod_geometric_stiffness",
@@ -316,6 +317,81 @@ def _compute_augmented_joint_row(
     )
 
 
+@wp.struct
+class SparseBodyBlocks:
+    """Block-sparse storage of the multi-body blocks: one ``6 x 6`` block per body and per body edge.
+
+    Each body of a multi-body block owns a diagonal slot, and each edge between two of its bodies owns one
+    coupling slot, which stores one of the two transposed coupling blocks. All arrays are empty for the
+    dense storage of :attr:`.types.LOXSystemData.matrix`.
+    """
+
+    values: wp.array[wp.float32]
+    """Row-major ``6 x 6`` entries of every slot, ``36`` per slot."""
+    body_slot: wp.array[wp.int32]
+    """Diagonal slot of each body, or ``-1`` for a single or prescribed body."""
+    pair_offset: wp.array[wp.int32]
+    """First entry of each body in :attr:`pair_neighbor` and :attr:`pair_code`, with a final end offset."""
+    pair_neighbor: wp.array[wp.int32]
+    """Neighbor body of each entry, which lists every body edge from both of its bodies."""
+    pair_code: wp.array[wp.int32]
+    """``2 * slot + transposed`` of each entry: the slot stores the coupling block ``A[neighbor, body]``,
+    rows of the neighbor and columns of the body, when ``transposed`` is ``0``, and ``A[body, neighbor]``
+    otherwise."""
+
+
+@wp.func
+def _sparse_diagonal_slot(sparse: SparseBodyBlocks, bid: wp.int32) -> wp.int32:
+    """Return the diagonal slot of a body in the block-sparse storage, or ``-1`` for the dense storage."""
+    if sparse.body_slot.shape[0] == 0 or bid < 0:
+        return -1
+    return sparse.body_slot[bid]
+
+
+@wp.func
+def _sparse_pair_code(sparse: SparseBodyBlocks, bid: wp.int32, neighbor: wp.int32) -> wp.int32:
+    """Return the code of the coupling block of a body and a neighbor, see :attr:`SparseBodyBlocks.pair_code`."""
+    for entry in range(sparse.pair_offset[bid], sparse.pair_offset[bid + 1]):
+        if sparse.pair_neighbor[entry] == neighbor:
+            return sparse.pair_code[entry]
+    return -1
+
+
+@wp.func
+def _sparse_diagonal_index(slot: wp.int32, row: wp.int32, col: wp.int32) -> wp.int32:
+    """Return the index of entry ``(row, col)`` of a diagonal slot."""
+    return 36 * slot + 6 * row + col
+
+
+@wp.func
+def _sparse_coupling_index(code: wp.int32, row: wp.int32, col: wp.int32) -> wp.int32:
+    """Return the index of entry ``(row, col)`` of the coupling block ``A[neighbor, body]`` of a pair code."""
+    slot = code // 2
+    if code % 2 == 1:
+        return 36 * slot + 6 * col + row
+    return 36 * slot + 6 * row + col
+
+
+@wp.func
+def _read_sparse_diagonal(sparse: SparseBodyBlocks, slot: wp.int32) -> mat66f:
+    """Read the diagonal block of a slot."""
+    block = mat66f(0.0)
+    for row in range(6):
+        for col in range(6):
+            block[row, col] = sparse.values[_sparse_diagonal_index(slot, row, col)]
+    return block
+
+
+@wp.func
+def _read_sparse_coupling(sparse: SparseBodyBlocks, code: wp.int32) -> mat66f:
+    """Read the coupling block ``A[neighbor, body]`` of a pair code."""
+    block = mat66f(0.0)
+    for row in range(6):
+        for col in range(6):
+            block[row, col] = sparse.values[_sparse_coupling_index(code, row, col)]
+    return block
+
+
 @wp.func
 def _matrix_index(
     dimension: wp.int32,
@@ -428,6 +504,7 @@ def _assemble_body_inertial_systems(
     # Outputs:
     matrix: wp.array2d[wp.float32],
     single_body_matrix: wp.array2d[wp.float32],
+    sparse: SparseBodyBlocks,
     right_hand_side: wp.array[wp.float32],
 ):
     """Write the inertial terms of each body and clear the off-diagonal blocks of its body edges.
@@ -459,6 +536,17 @@ def _assemble_body_inertial_systems(
         model_bodies_m_i[bid], data_bodies_I_i[bid], velocity_previous[bid], force_explicit, dt
     )
     right_hand_side[vector_offset + 6 * local_body + axis] = _select_axis(contribution.right_hand_side, axis)
+
+    slot = _sparse_diagonal_slot(sparse, bid)
+    if slot >= 0:
+        for row in range(6):
+            sparse.values[_sparse_diagonal_index(slot, row, axis)] = _select_axis(contribution.matrix[row], axis)
+        for edge in range(body_edge_offset[bid], body_edge_offset[bid + 1]):
+            code = _sparse_pair_code(sparse, bid, body_edge_neighbor[edge])
+            for row in range(6):
+                sparse.values[_sparse_coupling_index(code, row, axis)] = 0.0
+                sparse.values[_sparse_coupling_index(code, axis, row)] = 0.0
+        return
 
     # The six threads of a body write contiguous columns of each matrix row
     entries = block_matrix(matrix, single_body_matrix, block)
@@ -511,6 +599,7 @@ def _assemble_joint_rows(
     structural_body_impulse: wp.array[vec6f],
     matrix: wp.array2d[wp.float32],
     single_body_matrix: wp.array2d[wp.float32],
+    sparse: SparseBodyBlocks,
     right_hand_side: wp.array[wp.float32],
 ):
     """Assemble the dynamic rows and the frozen penalty terms of the structural rows of each joint.
@@ -635,6 +724,17 @@ def _assemble_joint_rows(
     dimension = dimensions[block]
     vector_offset = vector_offsets[block]
     wp.atomic_add(right_hand_side, vector_offset + 6 * bid_local + axis, right_hand_side_entry)
+    slot = _sparse_diagonal_slot(sparse, bid)
+    if slot >= 0:
+        for row in range(6):
+            wp.atomic_add(sparse.values, _sparse_diagonal_index(slot, row, axis), body_row[row])
+        if other_local >= 0:
+            # The slot stores one of the two transposed coupling blocks, which the side of its columns adds
+            code = _sparse_pair_code(sparse, bid, wp.where(on_a, bid_b, bid_a))
+            if code % 2 == 0:
+                for row in range(6):
+                    wp.atomic_add(sparse.values, _sparse_coupling_index(code, row, axis), cross_row[row])
+        return
     col = _body_matrix_row(vector_offset, inverse_permutation, bid_local, axis, dimension)
     rows = _body_matrix_rows(vector_offset, inverse_permutation, bid_local, dimension)
     entries = block_matrix(matrix, single_body_matrix, block)
@@ -692,6 +792,7 @@ def _assemble_rod_geometric_stiffness(
     # Outputs:
     matrix: wp.array2d[wp.float32],
     single_body_matrix: wp.array2d[wp.float32],
+    sparse: SparseBodyBlocks,
 ):
     """Add the rotational geometric stiffness of the stretch and shear rows of each stretched rod joint.
 
@@ -752,6 +853,12 @@ def _assemble_rod_geometric_stiffness(
     arm = anchor - wp.transform_get_translation(body_pose[bid])
     stiffness = dt * dt * _compute_point_geometric_stiffness(force, arm)
 
+    slot = _sparse_diagonal_slot(sparse, bid)
+    if slot >= 0:
+        for row in range(3):
+            for col in range(3):
+                wp.atomic_add(sparse.values, _sparse_diagonal_index(slot, 3 + row, 3 + col), stiffness[row, col])
+        return
     dimension = dimensions[block]
     rows = _body_matrix_rows(vector_offsets[block], inverse_permutation, bid_local, dimension)
     entries = block_matrix(matrix, single_body_matrix, block)
@@ -886,6 +993,7 @@ def _compute_free_body_blocks(
     inverse_permutation: wp.array[wp.int32],
     matrix: wp.array2d[wp.float32],
     single_body_matrix: wp.array2d[wp.float32],
+    sparse: SparseBodyBlocks,
     incidence_offset: wp.array[wp.int32],
     incidence_kind: wp.array[wp.int32],
     incidence_row: wp.array[wp.int32],
@@ -916,8 +1024,13 @@ def _compute_free_body_blocks(
     block = body_block[bid]
     if block < 0:
         return
-    rows = _body_matrix_rows(vector_offsets[block], inverse_permutation, body_local[bid], dimensions[block])
-    result = _read_body_block(block_matrix(matrix, single_body_matrix, block), dimensions[block], rows, rows)
+    slot = _sparse_diagonal_slot(sparse, bid)
+    result = mat66f(0.0)
+    if slot >= 0:
+        result = _read_sparse_diagonal(sparse, slot)
+    else:
+        rows = _body_matrix_rows(vector_offsets[block], inverse_permutation, body_local[bid], dimensions[block])
+        result = _read_body_block(block_matrix(matrix, single_body_matrix, block), dimensions[block], rows, rows)
     diagonal = 0.5 * (result + wp.transpose(result))
     _store_lower_mat66(diagonal_block, bid, diagonal)
     lower, valid = _cholesky_mat66(diagonal)
@@ -1201,6 +1314,7 @@ def make_patch_schur_kernel(woodbury: bool):
         inverse_permutation: wp.array[wp.int32],
         matrix: wp.array2d[wp.float32],
         single_body_matrix: wp.array2d[wp.float32],
+        sparse: SparseBodyBlocks,
         body_weight_enabled: wp.array[wp.int32],
         diagonal_block: wp.array2d[wp.float32],
         diagonal_lower: wp.array2d[wp.float32],
@@ -1278,9 +1392,13 @@ def make_patch_schur_kernel(woodbury: bool):
             if not (diagonal_lower[0, neighbor] > 0.0):
                 continue
             neighbor_lower = _load_lower_mat66(diagonal_lower, neighbor)
-            neighbor_rows = _body_matrix_rows(vector_offset, inverse_permutation, body_local[neighbor], dimension)
             # Y = L_j^-1 A_ji, then A_ij A_jj^-1 A_ji = Y^T Y
-            coupling = _read_body_block(entries, dimension, neighbor_rows, rows)
+            coupling = mat66f(0.0)
+            if _sparse_diagonal_slot(sparse, bid) >= 0:
+                coupling = _read_sparse_coupling(sparse, _sparse_pair_code(sparse, bid, neighbor))
+            else:
+                neighbor_rows = _body_matrix_rows(vector_offset, inverse_permutation, body_local[neighbor], dimension)
+                coupling = _read_body_block(entries, dimension, neighbor_rows, rows)
             solved = _solve_lower_mat66(neighbor_lower, coupling)
             pinned -= wp.transpose(solved) @ solved
         _store_lower_mat66(pinned_schur, bid, 0.5 * (pinned + wp.transpose(pinned)))
@@ -1306,6 +1424,7 @@ def _compute_patch_weights(
     # Outputs:
     matrix: wp.array2d[wp.float32],
     single_body_matrix: wp.array2d[wp.float32],
+    sparse: SparseBodyBlocks,
     weight: wp.array[mat66f],
     inverse_weight: wp.array[mat66f],
     single_body_inverse: wp.array[mat66f],
@@ -1341,7 +1460,12 @@ def _compute_patch_weights(
     write_matrix = enabled and matrix_weight_scale > 0.0
     if write_matrix or dimension == 6:
         weighted = _load_symmetric_mat66(diagonal_block, bid) + matrix_weight_scale * mean
-        if write_matrix:
+        slot = _sparse_diagonal_slot(sparse, bid)
+        if write_matrix and slot >= 0:
+            for row in range(6):
+                for col in range(6):
+                    sparse.values[_sparse_diagonal_index(slot, row, col)] = weighted[row, col]
+        elif write_matrix:
             rows = _body_matrix_rows(vector_offsets[block], inverse_permutation, body_local[bid], dimension)
             entries = block_matrix(matrix, single_body_matrix, block)
             for row in range(6):
